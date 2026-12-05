@@ -1,0 +1,13 @@
+[package]
+name = "ce-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast inference engine with BPE/Char tokenizers, KV-cache, samplers, and ChatSession"
+
+[dependencies]
+ce-tensor.workspace = true
+ce-nn.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

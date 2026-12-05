@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.ceml
+checkpoints/
+crates/ce-wasm/pkg/
+.DS_Store

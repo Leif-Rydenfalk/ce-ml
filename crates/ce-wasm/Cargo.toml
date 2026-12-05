@@ -1,0 +1,23 @@
+[package]
+name = "ce-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly + WebGPU bindings for training and running ce-ml Transformers directly in the browser"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[dependencies]
+ce-tensor.workspace = true
+ce-nn.workspace = true
+ce-train.workspace = true
+ce-infer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
