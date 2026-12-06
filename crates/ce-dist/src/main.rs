@@ -411,7 +411,7 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
 // ── ALICE-Train Worker (Runs Local Muon/AdamW Steps + Pushes INT8 Pseudo-Grads!) ──
 
 fn cmd_worker(args: &[String]) -> Result<()> {
-    let host = parse_str(args, "--host", "100.98.158.89:8790");
+    let host = parse_str(args, "--host", "127.0.0.1:8790");
     let node = parse_str(args, "--node", "worker");
     let shard = parse_usize(args, "--shard", 0);
     let rounds = parse_usize(args, "--rounds", 3);
@@ -625,7 +625,7 @@ fn cmd_stage1(args: &[String]) -> Result<()> {
 }
 
 fn cmd_stage0(args: &[String]) -> Result<()> {
-    let stage1_host = parse_str(args, "--stage1", "100.98.158.89:8791");
+    let stage1_host = parse_str(args, "--stage1", "127.0.0.1:8791");
     let d_model = parse_usize(args, "--d-model", 384);
     let n_layers = parse_usize(args, "--layers", 8);
     let split = parse_usize(args, "--split", n_layers / 2);

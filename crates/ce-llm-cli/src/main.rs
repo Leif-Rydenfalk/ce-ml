@@ -7,7 +7,18 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_HOST: &str = "100.98.158.89:8787"; // debian GTX 1060 over Tailscale
+const DEFAULT_HOST: &str = "127.0.0.1:8787";
+
+fn read_configured_host() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let content = std::fs::read_to_string(format!("{home}/.config/ce-llm/host")).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Message {
@@ -178,6 +189,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let host = parse_flag(&args, "--host")
         .or_else(|| std::env::var("CE_LLM_HOST").ok())
+        .or_else(read_configured_host)
         .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let mut kv_cache = parse_flag(&args, "--kv").unwrap_or_else(|| "prealloc_flash".to_string());
     let mut mode = parse_flag(&args, "--mode").unwrap_or_else(|| "brain".to_string());

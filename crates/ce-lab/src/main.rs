@@ -45,11 +45,16 @@ fn main() {
         _ => Device::best(),
     };
 
+    let data_root = std::env::var("CE_DATA_DIR")
+        .or_else(|_| std::env::var("HOME").map(|h| format!("{h}/data")))
+        .unwrap_or_else(|_| "./data".to_string());
+    let default_path = |rel: &str| format!("{data_root}/{rel}");
+
     let res: Result<()> = (|| -> Result<()> {
         match cmd {
             "ab-test" => {
-                let train = PathBuf::from(arg_str(rest, "--train", "/home/asdfghj/data/tinystories/train_25mb.txt"));
-                let valid = PathBuf::from(arg_str(rest, "--valid", "/home/asdfghj/data/tinystories/valid_4mb.txt"));
+                let train = PathBuf::from(arg_str(rest, "--train", &default_path("tinystories/train_25mb.txt")));
+                let valid = PathBuf::from(arg_str(rest, "--valid", &default_path("tinystories/valid_4mb.txt")));
                 let steps = arg_usize(rest, "--steps", 180);
                 let batch = arg_usize(rest, "--batch", 8);
                 let seq = arg_usize(rest, "--seq", 128);
@@ -58,47 +63,47 @@ fn main() {
                 ab_tinystories::run_tinystories_ab_test(&device, &train, &valid, steps, batch, seq, d, l)
             }
             "pretrain-ts" => {
-                let train = PathBuf::from(arg_str(rest, "--train", "/home/asdfghj/data/tinystories/train_25mb.txt"));
-                let valid = PathBuf::from(arg_str(rest, "--valid", "/home/asdfghj/data/tinystories/valid_4mb.txt"));
+                let train = PathBuf::from(arg_str(rest, "--train", &default_path("tinystories/train_25mb.txt")));
+                let valid = PathBuf::from(arg_str(rest, "--valid", &default_path("tinystories/valid_4mb.txt")));
                 let steps = arg_usize(rest, "--steps", 1200);
                 let batch = arg_usize(rest, "--batch", 16);
                 let seq = arg_usize(rest, "--seq", 128);
                 ab_tinystories::run_tinystories_pretrain(&device, &train, &valid, steps, batch, seq)
             }
             "kv-quality" => {
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
-                let valid = PathBuf::from(arg_str(rest, "--valid", "/home/asdfghj/data/tinystories/valid_4mb.txt"));
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
+                let valid = PathBuf::from(arg_str(rest, "--valid", &default_path("tinystories/valid_4mb.txt")));
                 let (_, model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 kv_quality::run_kv_quality_bench(&model, &tok, &valid, &device)
             }
             "parity-check" => {
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let in_json = PathBuf::from(arg_str(rest, "--in", "/tmp/parity_in.json"));
                 let out_json = PathBuf::from(arg_str(rest, "--out", "/tmp/parity_rust.json"));
                 let (_, model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
                 kv_quality::run_parity_dump(&model, &in_json, &out_json, &device)
             }
             "niah-2048" => {
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let (_, model, _) = load_hf_llama_model(&model_dir, 2048, &device)?;
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 kv_quality::run_niah_2048(&model, &tok, &device)
             }
             "bench-smol" => {
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let (_, model, _) = load_hf_llama_model(&model_dir, 1024, &device)?;
                 kv_quality::run_smol_speed_bench(&model, &device)
             }
             "focus-bench" => {
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let (_, model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 focus_memory::run_movable_focus_bench(&model, &tok, &device)
             }
             "scale-bench" => {
-                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", "/home/asdfghj/data/models/SmolLM2-360M-Instruct"));
-                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", &default_path("models/SmolLM2-360M-Instruct")));
+                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let (_, m135, _) = load_hf_llama_model(&t2_dir, 1024, &device)?;
                 let (_, m360, _) = load_hf_llama_model(&t1_dir, 1024, &device)?;
                 let tok = HfBpeTokenizer::load(&t2_dir.join("tokenizer.json"))?;
@@ -111,8 +116,8 @@ fn main() {
                 Ok(())
             }
             "plato-test" => {
-                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", "/home/asdfghj/data/models/SmolLM2-360M-Instruct"));
-                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", &default_path("models/SmolLM2-360M-Instruct")));
+                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let steps = arg_usize(rest, "--steps", 160);
                 let (_, t1, _) = load_hf_llama_model(&t1_dir, 512, &device)?;
                 let (_, t2, _) = load_hf_llama_model(&t2_dir, 512, &device)?;
@@ -121,16 +126,16 @@ fn main() {
                 Ok(())
             }
             "brain-proof" => {
-                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", "/home/asdfghj/data/models/SmolLM2-360M-Instruct"));
-                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", &default_path("models/SmolLM2-360M-Instruct")));
+                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let (_, t1, _) = load_hf_llama_model(&t1_dir, 512, &device)?;
                 let (_, t2, _) = load_hf_llama_model(&t2_dir, 512, &device)?;
                 let tok = HfBpeTokenizer::load(&t2_dir.join("tokenizer.json"))?;
                 platos_key::run_modular_brain_proof(&t1, &t2, &tok, &device)
             }
             "serve" => {
-                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", "/home/asdfghj/data/models/SmolLM2-360M-Instruct"));
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", &default_path("models/SmolLM2-360M-Instruct")));
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let addr = arg_str(rest, "--addr", "0.0.0.0:8787");
                 let web_dir = PathBuf::from(arg_str(rest, "--web", "crates/ce-wasm/web"));
                 let sft = arg_usize(rest, "--sft-steps", 650);
