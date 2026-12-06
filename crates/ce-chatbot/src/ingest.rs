@@ -29,7 +29,7 @@ pub struct IngestedData {
     pub raw_text: String,
 }
 
-const ALLOWED_EXTS: &[&str] = &["md", "rs", "txt", "log", "toml", "json"];
+const ALLOWED_EXTS: &[&str] = &["md", "rs", "txt", "log", "toml", "json", "jsonl"];
 
 fn looks_sensitive(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
@@ -160,6 +160,138 @@ pub fn ingest_paths(paths: &[PathBuf], max_bytes_per_file: usize) -> IngestedDat
         files_loaded.push((filename.clone(), content.len()));
         raw_text.push_str(content);
         raw_text.push('\n');
+
+        // Universal high-value parser for CE Data `.jsonl` shards:
+        //   1) Multi-turn `messages: [{role, content}]` Stage-1 conversations & RL episodes
+        //   2) `prompt` + `completion` / `question` + `answer` (including passthrough SciQ/GSM8K)
+        //   3) Verified Lean 4 math proofs (`problem` + `lean_code`)
+        if filename.ends_with(".jsonl") {
+            let mut lean_count = 0usize;
+            let mut conv_count = 0usize;
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    // Case 1: Multi-turn labeled `messages` array (Stage-1 conversations + RL episodes)
+                    if let Some(msgs) = v.get("messages").and_then(|x| x.as_array()) {
+                        let mut conv = vec![ChatMessage::system(SYSTEM_PROMPT)];
+                        for m in msgs {
+                            let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                            let txt = m.get("content").and_then(|c| c.as_str()).unwrap_or("").trim();
+                            if txt.is_empty() {
+                                continue;
+                            }
+                            match role {
+                                "user" => conv.push(ChatMessage::user(compact_snippet(txt, 220))),
+                                "assistant" => conv.push(ChatMessage::assistant(compact_snippet(txt, 260))),
+                                _ => {}
+                            }
+                        }
+                        if conv.len() >= 3 {
+                            if conv_count < 6 {
+                                if let (Some(u), Some(a)) = (conv.get(1), conv.get(2)) {
+                                    let kws = extract_keywords(&a.content, 3);
+                                    if !kws.is_empty() {
+                                        probes.push(EvalProbe {
+                                            prompt: u.content.clone(),
+                                            expected_keywords: kws,
+                                            source: filename.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            all_convs.push(conv);
+                            conv_count += 1;
+                            continue;
+                        }
+                    }
+
+                    // Case 2: Grounded `prompt` + `completion` or `question` + `answer`
+                    if let (Some(q), Some(a)) = (
+                        v.get("prompt")
+                            .or_else(|| v.get("question"))
+                            .and_then(|x| x.as_str()),
+                        v.get("completion")
+                            .or_else(|| v.get("answer"))
+                            .and_then(|x| x.as_str()),
+                    ) {
+                        let q_clean = compact_snippet(q, 180);
+                        let a_clean = compact_snippet(a, 240);
+                        if !q_clean.is_empty() && !a_clean.is_empty() {
+                            all_convs.push(vec![
+                                ChatMessage::system(SYSTEM_PROMPT),
+                                ChatMessage::user(q_clean),
+                                ChatMessage::assistant(a_clean),
+                            ]);
+                            conv_count += 1;
+                            continue;
+                        }
+                    }
+
+                    // Case 3: Verified Lean 4 theorems (`problem` + `lean_code`)
+                    if let (Some(problem), Some(lean_code)) =
+                        (v.get("problem").and_then(|x| x.as_str()), v.get("lean_code").and_then(|x| x.as_str()))
+                    {
+                        let final_ans = v
+                            .get("final_answer")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("QED");
+                        let chain = v
+                            .get("reasoning_chain")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|s| s.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
+                            .unwrap_or_default();
+                        let short_prob = compact_snippet(problem, 120);
+                        let short_code = compact_snippet(lean_code, 160);
+                        let ans = if chain.is_empty() {
+                            format!("Lean 4 proof ({final_ans}): {short_code}")
+                        } else {
+                            format!(
+                                "{} Lean 4: {}",
+                                compact_snippet(&chain, 100),
+                                short_code
+                            )
+                        };
+                        all_convs.push(vec![
+                            ChatMessage::system(SYSTEM_PROMPT),
+                            ChatMessage::user(format!("Prove in Lean 4: {short_prob}")),
+                            ChatMessage::assistant(ans.clone()),
+                        ]);
+                        // Also add a fault/typo-injected prompt for the exact same Lean 4 theorem!
+                        if lean_count % 3 == 0 {
+                            let noisy_q = crate::corpus::corrupt_prompt(
+                                &format!("Prove in Lean 4: {short_prob}"),
+                                lean_count as u64 + 17,
+                            );
+                            all_convs.push(vec![
+                                ChatMessage::system(SYSTEM_PROMPT),
+                                ChatMessage::user(noisy_q),
+                                ChatMessage::assistant(ans),
+                            ]);
+                        }
+                        if lean_count < 3 {
+                            probes.push(EvalProbe {
+                                prompt: format!("Prove in Lean 4: {short_prob}"),
+                                expected_keywords: vec!["theorem".into()],
+                                source: filename.clone(),
+                            });
+                        }
+                        lean_count += 1;
+                        if lean_count >= 40 {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         let stem = filename
             .trim_end_matches(".md")

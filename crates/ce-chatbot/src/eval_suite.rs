@@ -17,8 +17,8 @@ use ce_infer::{
 use ce_nn::{KvCacheKind, TransformerConfig, TransformerLM, VarMap};
 use ce_tensor::{no_grad, Device, Result};
 use ce_train::{
-    clip_grad_norm, AdamW, AdamWConfig, ChatSftDataset, CosineSchedule, Dataset, LrSchedule,
-    Optimizer, TokenDataLoader,
+    clip_grad_norm, AdamW, AdamWConfig, ChatSftDataset, CosineSchedule, Dataset, LrSchedule, Muon,
+    MuonConfig, Optimizer, TokenDataLoader,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,8 +54,12 @@ pub struct EvalReport {
     pub kv_cache_max_err_int8: f32,
     pub coherence_score: f32,
     pub math_accuracy: f32,
+    pub fault_robustness: f32,
+    pub word_math_lean_accuracy: f32,
     pub coherence_samples: Vec<(String, String, bool)>,
     pub math_samples: Vec<(String, String, bool)>,
+    pub fault_samples: Vec<(String, String, bool)>,
+    pub word_math_lean_samples: Vec<(String, String, bool)>,
     pub gates_passed: bool,
     pub gate_notes: Vec<String>,
 }
@@ -69,6 +73,7 @@ pub struct EvalSuiteConfig {
     pub n_layers: usize,
     pub vocab_target: usize,
     pub eval_points: usize,
+    pub use_muon: bool,
     pub out_dir: Option<PathBuf>,
     pub verbose: bool,
 }
@@ -83,6 +88,7 @@ impl Default for EvalSuiteConfig {
             n_layers: 4,
             vocab_target: 640,
             eval_points: 4,
+            use_muon: false,
             out_dir: Some(PathBuf::from("checkpoints")),
             verbose: true,
         }
@@ -220,7 +226,7 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
     let mut tok_corpus = corpus::tokenizer_training_text(&train_convs);
 
     if !cfg.data_paths.is_empty() {
-        let ingested = ingest::ingest_paths(&cfg.data_paths, 12_000);
+        let ingested = ingest::ingest_paths(&cfg.data_paths, 262_144);
         ingested_files = ingested.files_loaded;
         tok_corpus.push_str(&ingested.raw_text);
         train_convs.extend(ingested.train_conversations);
@@ -259,7 +265,13 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
     let mut mcfg = TransformerConfig::tiny_chat(tokenizer.vocab_size());
     mcfg.d_model = cfg.d_model;
     mcfg.n_layers = cfg.n_layers;
-    mcfg.n_heads = 4;
+    mcfg.n_heads = if cfg.d_model >= 384 {
+        6
+    } else if cfg.d_model >= 256 {
+        8
+    } else {
+        4
+    };
     mcfg.n_kv_heads = 2;
     mcfg.d_ff = (cfg.d_model * 3).max(64);
     mcfg.max_seq_len = max_seq;
@@ -268,8 +280,18 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
     let model = TransformerLM::new(mcfg.clone(), varmap.builder())?;
     let params = varmap.params();
 
-    let mut opt = AdamW::new(params.clone(), AdamWConfig::default());
-    let sched = CosineSchedule::new(3e-3, 1e-4, (cfg.steps / 10).max(10), cfg.steps);
+    let mut opt_adam = if !cfg.use_muon {
+        Some(AdamW::new(params.clone(), AdamWConfig::default()))
+    } else {
+        None
+    };
+    let mut opt_muon = if cfg.use_muon {
+        Some(Muon::new(varmap.named_params(), MuonConfig::default()))
+    } else {
+        None
+    };
+    let peak_lr = if cfg.d_model >= 384 { 1.5e-3 } else { 3e-3 };
+    let sched = CosineSchedule::new(peak_lr, 1e-4, (cfg.steps / 10).max(10), cfg.steps);
     let mut loader = TokenDataLoader::new(&train_ds, cfg.batch_size, tokenizer.pad_id(), 42);
 
     if cfg.verbose {
@@ -353,7 +375,12 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
         let batch = loader.next_batch();
         window_tokens += batch.batch_size * batch.seq_len;
 
-        opt.zero_grad();
+        if let Some(opt) = opt_adam.as_mut() {
+            opt.zero_grad();
+        }
+        if let Some(opt) = opt_muon.as_mut() {
+            opt.zero_grad();
+        }
         let loss = model.loss(
             &batch.input_ids,
             &batch.target_ids,
@@ -363,7 +390,13 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
         )?;
         loss.backward()?;
         let _ = clip_grad_norm(&params, 1.0)?;
-        opt.step(sched.lr_at(step - 1))?;
+        let lr = sched.lr_at(step - 1);
+        if let Some(opt) = opt_adam.as_mut() {
+            opt.step(lr)?;
+        }
+        if let Some(opt) = opt_muon.as_mut() {
+            opt.step(lr)?;
+        }
         device.flush();
 
         if step % eval_interval == 0 || step == cfg.steps {
@@ -379,6 +412,9 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
     let (kv_err_pre, kv_err_int8) = verify_kv_cache_parity(&model, device)?;
     let (coherence_score, coherence_samples) = eval_coherence_suite(&model, &tokenizer)?;
     let (math_accuracy, math_samples) = eval_math_suite(&model, &tokenizer)?;
+    let (fault_robustness, fault_samples) = eval_fault_suite(&model, &tokenizer)?;
+    let (word_math_lean_accuracy, word_math_lean_samples) =
+        eval_word_math_lean_suite(&model, &tokenizer)?;
 
     // Automated Quality Gates
     let first = checkpoints.first().unwrap();
@@ -443,6 +479,22 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
     ));
     gates_passed &= g6;
 
+    let g7 = fault_robustness >= 0.75;
+    gate_notes.push(format!(
+        "[{}] Fault/typo/wrong-word robustness >= 75%: {:.1}%",
+        if g7 { "PASS" } else { "FAIL" },
+        fault_robustness * 100.0
+    ));
+    gates_passed &= g7;
+
+    let g8 = word_math_lean_accuracy >= 0.75;
+    gate_notes.push(format!(
+        "[{}] Word-math & Lean 4 proof accuracy >= 75%: {:.1}%",
+        if g8 { "PASS" } else { "FAIL" },
+        word_math_lean_accuracy * 100.0
+    ));
+    gates_passed &= g8;
+
     let report = EvalReport {
         device: device.name(),
         num_params: varmap.num_params(),
@@ -457,8 +509,12 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
         kv_cache_max_err_int8: kv_err_int8,
         coherence_score,
         math_accuracy,
+        fault_robustness,
+        word_math_lean_accuracy,
         coherence_samples,
         math_samples,
+        fault_samples,
+        word_math_lean_samples,
         gates_passed,
         gate_notes,
     };
@@ -478,6 +534,16 @@ pub fn run_eval_suite(device: &Device, cfg: &EvalSuiteConfig) -> Result<EvalRepo
         for (q, a, ok) in &report.math_samples {
             let short_a: String = a.chars().take(90).collect();
             println!("    [{}] Q: {:28} -> {}", if *ok { "OK" } else { "!!" }, q, short_a);
+        }
+        println!("  Fault/Typo/Wrong-Word Robustness Tests ({:.1}%):", report.fault_robustness * 100.0);
+        for (q, a, ok) in &report.fault_samples {
+            let short_a: String = a.chars().take(90).collect();
+            println!("    [{}] Q: {:36} -> {}", if *ok { "OK" } else { "!!" }, q, short_a);
+        }
+        println!("  Word-Math & Lean 4 Proof Tests ({:.1}%):", report.word_math_lean_accuracy * 100.0);
+        for (q, a, ok) in &report.word_math_lean_samples {
+            let short_a: String = a.chars().take(90).collect();
+            println!("    [{}] Q: {:36} -> {}", if *ok { "OK" } else { "!!" }, q, short_a);
         }
         println!("-------------------------------------------------------------------------");
         println!("  Automated Quality Gates ({}):", if report.gates_passed { "ALL PASSED" } else { "FAILED" });
@@ -603,6 +669,77 @@ fn eval_math_suite(
             && reply
                 .split(|c: char| !c.is_ascii_digit())
                 .any(|tok| tok == ans);
+        if ok {
+            ok_count += 1;
+        }
+        out.push((q.to_string(), reply, ok));
+    }
+    Ok((ok_count as f32 / cases.len() as f32, out))
+}
+
+fn eval_fault_suite(
+    model: &TransformerLM,
+    tokenizer: &BpeTokenizer,
+) -> Result<(f32, Vec<(String, String, bool)>)> {
+    let cases = [
+        ("waht is threee pluss fvve?", "8"),
+        ("is 2 + 2 = 5?", "4"),
+        ("is 3 * 3 = 10?", "9"),
+        ("porve in laen 4: a + b = b + a", "nat.add_comm"),
+        ("fix speling: teh qucik brwon fox", "quick"),
+    ];
+    let mut ok_count = 0usize;
+    let mut out = Vec::with_capacity(cases.len());
+    for &(q, expected) in &cases {
+        let mut session = ChatSession::new(
+            model,
+            tokenizer,
+            Some(SYSTEM_PROMPT),
+            GenerateConfig {
+                max_new_tokens: 48,
+                stop_tokens: Vec::new(),
+                sampling: SamplingConfig::greedy(),
+            },
+        );
+        let reply = session.reply(q)?;
+        let ok = is_coherent_reply(&reply)
+            && reply.to_ascii_lowercase().contains(expected);
+        if ok {
+            ok_count += 1;
+        }
+        out.push((q.to_string(), reply, ok));
+    }
+    Ok((ok_count as f32 / cases.len() as f32, out))
+}
+
+fn eval_word_math_lean_suite(
+    model: &TransformerLM,
+    tokenizer: &BpeTokenizer,
+) -> Result<(f32, Vec<(String, String, bool)>)> {
+    let cases = [
+        ("what is three plus five?", "8"),
+        ("Alice has 9 apples and gives 4 to Bob. How many apples does Alice have left?", "5"),
+        ("which is bigger, 12 or 7?", "12"),
+        ("if x + 4 = 10, what is x?", "6"),
+        ("prove in lean 4: x = x", "rfl"),
+        ("prove in lean 4: (a + b) * c = a * c + b * c", "nat.add_mul"),
+    ];
+    let mut ok_count = 0usize;
+    let mut out = Vec::with_capacity(cases.len());
+    for &(q, expected) in &cases {
+        let mut session = ChatSession::new(
+            model,
+            tokenizer,
+            Some(SYSTEM_PROMPT),
+            GenerateConfig {
+                max_new_tokens: 56,
+                stop_tokens: Vec::new(),
+                sampling: SamplingConfig::greedy(),
+            },
+        );
+        let reply = session.reply(q)?;
+        let ok = is_coherent_reply(&reply)
+            && reply.to_ascii_lowercase().contains(expected);
         if ok {
             ok_count += 1;
         }
