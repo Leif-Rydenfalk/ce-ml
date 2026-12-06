@@ -585,15 +585,18 @@ impl SmartLayerKvCache {
                     return Ok(());
                 }
 
-                // Steady-state O(1) H2O Heavy-Hitter Eviction!
-                // Decay non-sink scores slightly so stale low-attention tokens naturally yield to hot heavy-hitters.
+                // Steady-state O(1) H2O Heavy-Hitter + Exact Recent-Ring Eviction!
+                // Layout:
+                //   [0 .. sink_len)                   -> Attention Sinks (never evicted)
+                //   [sink_len .. sink_len+heavy_len)  -> Heavy-Hitter Bank (high-salience distant tokens)
+                //   [sink_len+heavy_len .. capacity)  -> Exact Recent Ring (ALWAYS holds latest `recent_len` tokens!)
                 let heavy_start = *sink_len;
                 let recent_start = (*sink_len + *heavy_len).min(*capacity);
                 for s in slot_scores.iter_mut().skip(heavy_start) {
-                    *s *= 0.96;
+                    *s *= 0.985;
                 }
 
-                // Handle token-by-token eviction (for t_new == 1 decode or chunked prefill)
+                // Handle token-by-token eviction (for t_new == 1 decode or overflow prefill)
                 for step in 0..t_new {
                     let k_tok = if t_new == 1 {
                         new_k.clone()
@@ -606,33 +609,26 @@ impl SmartLayerKvCache {
                         new_v.slice(2, step, 1)?
                     };
 
-                    // Pick victim slot: compare the oldest recent slot vs the weakest heavy-hitter slot!
-                    // High-salience heavy hitters survive in `[sink_len .. recent_start)`!
+                    let pos = *logical_len;
                     let target_slot = if *logical_len < *capacity {
                         *logical_len
                     } else {
                         *evictions += 1;
-                        let mut weakest_heavy = heavy_start;
-                        let mut min_heavy_score = f32::INFINITY;
-                        for idx in heavy_start..recent_start {
-                            if slot_scores[idx] < min_heavy_score {
-                                min_heavy_score = slot_scores[idx];
-                                weakest_heavy = idx;
-                            }
-                        }
                         if *recent_len > 0 && recent_start < *capacity {
+                            // ALWAYS write the newest token into the exact oldest recent-ring slot so
+                            // the last `recent_len` tokens are 100% preserved (never evicted prematurely)!
                             let cand_recent = recent_start + (*recent_cursor % *recent_len);
                             *recent_cursor = recent_cursor.wrapping_add(1);
-                            // If the evicted recent token had higher cumulative salience than the weakest
-                            // heavy hitter, protect the recent token and evict the weakest heavy slot instead!
-                            if heavy_start < recent_start
-                                && slot_scores[cand_recent] > min_heavy_score * 1.05
-                            {
-                                weakest_heavy
-                            } else {
-                                cand_recent
-                            }
+                            cand_recent
                         } else {
+                            let mut weakest_heavy = heavy_start;
+                            let mut min_heavy_score = f32::INFINITY;
+                            for idx in heavy_start..recent_start {
+                                if slot_scores[idx] < min_heavy_score {
+                                    min_heavy_score = slot_scores[idx];
+                                    weakest_heavy = idx;
+                                }
+                            }
                             weakest_heavy.min(*capacity - 1)
                         }
                     };
@@ -644,13 +640,9 @@ impl SmartLayerKvCache {
                         &v_tok, v_q, v_scales, *b, *h_kv, 1, *d, *capacity, target_slot,
                     )?;
 
-                    // Estimate token salience from its key/value energy norm (zero GPU stall on decode:
-                    // lightweight periodic refresh or direct positional+salience boost)
-                    let pos = *logical_len;
                     slot_pos[target_slot] = pos;
                     if target_slot >= *sink_len {
-                        // Give newly written tokens a recency-weighted score + harmonic salience pulse
-                        slot_scores[target_slot] = 1.25 + ((pos % 7 == 0) as u32 as f32) * 0.35;
+                        slot_scores[target_slot] = 1.0 + 0.01 * (pos as f32);
                     }
                     *logical_len += 1;
                 }

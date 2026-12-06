@@ -11,6 +11,7 @@ members = [
     "crates/ce-reason",
     "crates/ce-brain",
     "crates/ce-dist",
+    "crates/ce-lab",
 ]
 
 [workspace.package]

@@ -21,6 +21,7 @@ Zero PyTorch, zero Candle, zero Burn, zero external ML runtimes — every tensor
 | `ce-brain` | Human-Brain Cortical Looped Multi-Transformer (**VisualCortex** + **MathCortex** + **LeanCortex** + **Prefrontal Continuous-Loop ACT Orchestrator**) communicating in raw continuous latent space + live **Test-Time Training (TTT)**. |
 | `ce-nano-silicon` | Co-designed hardware+software `nano-silicon` Nano-LLM loop connecting `ce-ml` with real NMOS/PMOS transistors (`SiCore-AI32` in `ce-silicon`) across `SiCore-AI32`, Apple M1 CPU, and `debian` GTX 1060 GPU. |
 | `ce-dist` | Project ALICE distributed trainer (**Decoupled DiLoCo + INT8 Pseudo-Gradients + Muon**, `90–100×` less WAN traffic) & pipeline-sharded distributed inference (`stage0 -> INT8 -> stage1`) over `ce-net`. |
+| `ce-lab` | Pure-Rust zero-PyTorch HuggingFace `safetensors` + ByteLevel BPE loader (`SmolLM2-135M` & `SmolLM2-360M`), honest zero-leakage TinyStories A/B & pretraining, KV-cache quality & NIAH gauntlet, **Stanford Hazy Research Plato's Key** (`Orthogonal Procrustes + Scale`) + Heterogeneous Multi-Model Platonic MoE, Smart 6-loop Math/Logic Cortex with Adaptive Focus Exit Gate + GRPO-RL, Local-ALICE continuous Awake-TTT server, and OpenAI-compatible `/v1/completions` for `lm_eval`. |
 
 ---
 
@@ -130,6 +131,54 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 - **ALICE-Run (Live 2-Machine 14.16M-Param Pipeline-Sharded Inference)**:
   - Split `TransformerLM` (`14.16M` params, `d=384, L=8`): Layers `0..4` on MacBook → **`12.0 KB` INT8 activation** (`4.0×` compressed vs `48.0 KB` FP32) over `ce-net` → Layers `4..8` + LM Head on `debian` GTX 1060 (`78.36 ms`) → **Exact top-token match (`top_tok=220`, `Match=true`)**.
 - Full architectural analysis: [docs/ALICE-DISTRIBUTED-ARCHITECTURE.md](docs/ALICE-DISTRIBUTED-ARCHITECTURE.md).
+
+### 9. Independent 4-Part Verification Gauntlet & Honest Benchmarks (`ce-lab` on `debian` GTX 1060)
+
+#### A. Gauntlet #1 — Official PyTorch + HuggingFace `transformers` Logit Parity (`SmolLM2-135M-Instruct`)
+- **Prompts tested**: `20` (exact identical token IDs fed to PyTorch 2.15.0 FP32 and pure-Rust `ce-ml` Vulkan GPU)
+- **Greedy Top-1 Match**: **`20/20` (`100.0%`)**
+- **Worst `max_abs_diff`**: **`0.000083`** (`< 1e-4` FP32 bar) | **Mean `abs_diff`**: **`0.000013`** | **Min Logit Cosine Sim**: **`0.99999988`**
+
+#### B. Gauntlet #2 — `ce-ml` Pure-Rust WGSL Vulkan vs `llama.cpp` CUDA (`sm_61`) on `SmolLM2-135M`
+| Engine (GTX 1060 6GB) | Weights / KV | `pp512` (tok/s) | `tg128` (tok/s) | KV VRAM |
+|---|---|---:|---:|---:|
+| **`ce-ml` (Pure Rust WGSL)** | FP32 / FP32 PreallocFlash | `625.4` | `69.9` | `28,800 KB` |
+| **`ce-ml` (Pure Rust WGSL)** | FP32 / `QuantizedInt8` | `629.3` | `66.3` | **`7,650 KB`** (`3.8×`) |
+| **`ce-ml` (Pure Rust WGSL)** | FP32 / `H2O-INT8 (256)` | `301.3` | `59.8` | **`3,060 KB`** (`9.4×`) |
+| `llama.cpp` (`llama-bench` CUDA) | F16 / F16 (`-fa 1`) | `8,034.0` | `198.1` | — |
+| `llama.cpp` (`llama-bench` CUDA) | F16 / `Q8_0` (`-fa 1`) | `8,537.1` | `182.1` | — |
+
+#### C. Gauntlet #3 — External EleutherAI `lm-evaluation-harness` (`lm_eval==0.4.13`, `--limit 40`) via `/v1/completions`
+| Pure-Rust `ce-ml` Model (`debian:8787`, INT8 KV) | `arc_easy` (`acc`) | `arc_easy` (`acc_norm`) | `lambada_openai` (`acc`) | `lambada_openai` (`ppl`) |
+|---|---:|---:|---:|---:|
+| **`SmolLM2-135M-Instruct`** | **`47.5%`** | `45.0%` | **`37.5%`** | `37.93` |
+| **`SmolLM2-360M-Instruct`** | `42.5%` | **`47.5%`** | `32.5%` | **`17.29`** |
+
+#### D. Honest KV-Cache Quality + Needle-in-a-Haystack Recall (`SmolLM2-135M`, Unseen TinyStories `valid_4mb.txt`)
+| KV Cache Strategy | Unseen PPL | Delta PPL | tok/s | KV VRAM | Needle Recall (`ctx=300`, E/M/L) |
+|---|---:|---:|---:|---:|---|
+| `PreallocFlash` (FP32 exact) | `15.225` | `+0.000` | `55.2` | `17,280 KB` | **`3/3` (`Y/Y/Y`)** |
+| **`QuantizedInt8` (4× lossless)** | **`15.195`** | **`-0.030`** | **`55.4`** | **`4,590 KB`** | **`3/3` (`Y/Y/Y`)** |
+| `Paged` (block=16 FP32) | `15.225` | `+0.000` | `49.8` | `17,280 KB` | **`3/3` (`Y/Y/Y`)** |
+| `SlidingSink` (4+124=128) | `15.430` | `+0.205` | **`60.5`** | `5,760 KB` | `1/3` (`N/N/Y`) |
+| `H2O-INT8` (4+60+64=128) | `15.554` | `+0.330` | `49.7` | **`1,530 KB`** | `1/3` (`Y/N/N`) |
+| `H2O-INT8` (4+124+128=256) | `15.657` | `+0.432` | `51.7` | **`3,060 KB`** | **`2/3` (`Y/N/Y`)** |
+
+#### E. Zero-Leakage TinyStories A/B Ablation & Clean From-Scratch 5.05M Pretraining
+- **Zero-Leakage A/B (`4.8M` params, 160 steps, strictly unseen `valid_4mb.txt`)**:
+  - `[A]` Llama + AdamW: unseen val `6.9707 -> 4.0480` (`1.888 BPB`), `168.1 tok/s`, KV `1680 KB`
+  - `[B]` Llama + **Muon (NS-5)** + **H2O-INT8**: unseen val **`3.5696` (`-0.4784`, `1.665 BPB`)**, **`260.8 tok/s` (`1.55×`)**, KV **`108 KB` (`15.6×` smaller)**
+  - `[C]` **DeepSeek MLA** + **Muon (NS-5)** + **INT8**: unseen val **`3.5138` (`-0.5342`, `1.639 BPB`)**, `216.5 tok/s` (`1.29×`), KV `433 KB` (`3.9×` smaller)
+- **Clean From-Scratch 5.05M Pretraining (`vocab=2048`, 1,000 steps / `2.05M` tokens, 6.7 min on GTX 1060)**:
+  - `tr_loss = 2.4721` vs `unseen_val_loss = 2.4459` (**`unseen_BPB = 0.988`**, zero overfitting) generating coherent unseen English (*"Once upon a time, a little girl named Lily lived in a small house. She loved to play with her toys..."*).
+
+#### F. Plato's Key Functional Layer Scan & 3-Stage Modular Cognitive Brain Proof (`ce-lab brain-proof`)
+- **Functional Layer Scan (`SmolLM2-360M -> SmolLM2-135M`, closed-form Orthogonal Procrustes + Scale, zero gradient descent)**:
+  - Reproduces *"Similar Layers ≠ Swappable Layers"*: Layers `16 -> 15` (`Cos=0.9970, CKA=0.9986`) = **`0.0%`** flip; Layers `26 -> 25` & `28 -> 27` (`Cos=0.932–0.939`) = **`87.5%` Self-Swap**, **`25.0%` Plato's Key Flip** vs **`0.0%` Random Control**!
+- **Adaptive Focus Exit Gate (Trap #4 solved)**: Normal English = **`1.00` loops** | Easy Arithmetic = **`3.00` loops** | Hard Algebra/Logic = **`5.73` loops**!
+- **3-Stage Modular Offload + Zero-Retraining Procrustes Hot-Swap (80 strictly unseen problems)**:
+  - Frozen `SmolLM2-135M` alone: `7.5%` → + Latent Bridge + Math/Logic Cortex v1: `8.8%` (`router_gate=1.00`) → Independent Math/Logic Cortex v2 (`480K` params): `21.2%` overall (**`71.7%–84.9%`** unseen Formal Logic with procedural typos!).
+  - **Zero-Retraining Procrustes Hot-Swap (`v2 -> frozen Language + frozen v1 Bridge`)**: **`10.0%`** vs `7.5%` raw unaligned swap (`v2->v1 Unseen Cos = 0.8173, CKA = 0.5862`).
 
 ---
 

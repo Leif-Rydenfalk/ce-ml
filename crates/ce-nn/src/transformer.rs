@@ -373,6 +373,79 @@ impl TransformerLM {
         }
     }
 
+    /// Extract raw hidden states `[B, T, d_model]` right after block `tap_layer` (0-indexed).
+    /// Used by **Plato's Key** (Orthogonal Procrustes latent alignment) and heterogeneous multi-model MoE!
+    pub fn hidden_at_layer(
+        &self,
+        token_ids: &[u32],
+        batch: usize,
+        seq_len: usize,
+        tap_layer: usize,
+    ) -> Result<Tensor> {
+        let mut x = self
+            .tok_emb
+            .forward_ids(token_ids, Shape::new(vec![batch, seq_len]))?;
+        if let Some(pos_emb) = &self.pos_emb {
+            let positions: Vec<u32> = (0..seq_len).map(|t| t as u32).collect();
+            let pe = pos_emb.forward_ids(&positions, Shape::new(vec![1, seq_len]))?;
+            x = x.add(&pe)?;
+        }
+        let stop = (tap_layer + 1).min(self.blocks.len());
+        for block in &self.blocks[..stop] {
+            x = block.forward_with_cache(x, None)?;
+        }
+        Ok(x)
+    }
+
+    /// **Plato's Key Functional Layer Swap / Latent Thought Injection**:
+    /// Runs blocks `0..=swap_layer`, blends/replaces `hidden[0, swap_pos, :]` with
+    /// `(1 - alpha) * h + alpha * injected_vec` (where `alpha = 1.0` is an exact full layer swap
+    /// and `0 < alpha < 1` is MoE latent residual injection), then continues through remaining
+    /// blocks to produce vocabulary logits `[B, T, vocab_size]`.
+    pub fn forward_with_layer_swap(
+        &self,
+        token_ids: &[u32],
+        batch: usize,
+        seq_len: usize,
+        swap_layer: usize,
+        swap_pos: usize,
+        injected_vec: &[f32],
+        alpha: f32,
+    ) -> Result<Tensor> {
+        let device = self.tok_emb.weight.device().clone();
+        let d = self.config.d_model;
+        let mut x = self
+            .tok_emb
+            .forward_ids(token_ids, Shape::new(vec![batch, seq_len]))?;
+        if let Some(pos_emb) = &self.pos_emb {
+            let positions: Vec<u32> = (0..seq_len).map(|t| t as u32).collect();
+            let pe = pos_emb.forward_ids(&positions, Shape::new(vec![1, seq_len]))?;
+            x = x.add(&pe)?;
+        }
+        let stop = (swap_layer + 1).min(self.blocks.len());
+        for block in &self.blocks[..stop] {
+            x = block.forward_with_cache(x, None)?;
+        }
+        if batch == 1 && swap_pos < seq_len && injected_vec.len() == d {
+            let mut h_data = x.to_vec()?;
+            let off = swap_pos * d;
+            let keep = 1.0 - alpha;
+            for j in 0..d {
+                h_data[off + j] = keep * h_data[off + j] + alpha * injected_vec[j];
+            }
+            x = Tensor::from_vec(h_data, Shape::new(vec![batch, seq_len, d]), &device)?;
+        }
+        for block in &self.blocks[stop..] {
+            x = block.forward_with_cache(x, None)?;
+        }
+        let h = self.final_norm.forward(x)?;
+        if let Some(head) = &self.lm_head {
+            head.forward(h)
+        } else {
+            self.tok_emb.project_logits(&h)
+        }
+    }
+
     /// Compute next-token cross-entropy loss given `input_ids: [B * T]` and `target_ids: [B * T]`.
     pub fn loss(
         &self,

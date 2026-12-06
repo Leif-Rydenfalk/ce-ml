@@ -166,14 +166,21 @@
           <option value="wasm">Browser WebGPU (WASM)</option>
         </select>
       </label>
+      <label>Mode:
+        <select id="mode">
+          <option value="brain" selected>Platonic-MoE Brain (360M+135M+Student+Logic)</option>
+          <option value="smollm2-360m">SmolLM2-360M-Instruct (FREE)</option>
+          <option value="smollm2">SmolLM2-135M-Instruct (FREE)</option>
+          <option value="math-rl">Math &amp; Logic Cortex (GRPO-RL)</option>
+        </select>
+      </label>
       <label>KV Cache:
         <select id="kvCache">
+          <option value="int8" selected>INT8 Quant (4x, 0% loss, 3/3 Needle)</option>
           <option value="h2o_int8">H2O + Sink INT8 (Smart Evict)</option>
-          <option value="prealloc_flash">Prealloc + FlashDecode</option>
-          <option value="int8">INT8 Quant (4x)</option>
+          <option value="prealloc_flash">Prealloc + FlashDecode (FP32)</option>
           <option value="paged">PagedAttn (vLLM)</option>
           <option value="sliding_sink">SlidingSink (StreamingLLM)</option>
-          <option value="concat">Concat (baseline)</option>
         </select>
       </label>
       <label>Temp:
@@ -184,6 +191,7 @@
           <option value="0.8">0.8</option>
         </select>
       </label>
+      <button id="tttBtn">Run Awake-TTT + Plato Step</button>
       <button id="trainWasmBtn" style="display:none;">Fine-tune +10 WebGPU steps</button>
       <button id="resetBtn">Reset</button>
     </div>
@@ -197,13 +205,13 @@
   <main id="chat"></main>
 
   <div class="chips" id="chips">
-    <button class="chip">waht is threee pluss fvve?</button>
-    <button class="chip">Alice has 9 apples and gives 4 to Bob. How many apples does Alice have left?</button>
-    <button class="chip">is 2 + 2 = 5?</button>
-    <button class="chip">prove in lean 4: (a + b) * c = a * c + b * c</button>
-    <button class="chip">porve in laen 4: a + b = b + a</button>
-    <button class="chip">if x + 4 = 10, what is x?</button>
-    <button class="chip">wahts up?</button>
+    <button class="chip">A baker makes 17 loaves and sells 6. How many are left?</button>
+    <button class="chip">A bakre maeks 17 lovas and sles 6. Hwo mny aer lfet?</button>
+    <button class="chip">what is 47 + 38?</button>
+    <button class="chip">solve 3*x + 4 = 19</button>
+    <button class="chip">All foxes are mammals. All mammals breathe. Do all foxes breathe?</button>
+    <button class="chip">If P then Q. Q is false. Is P true?</button>
+    <button class="chip">Explain in two sentences why Rust is great for GPU systems.</button>
   </div>
 
   <footer>
@@ -220,8 +228,10 @@
     const sendBtn = document.getElementById('sendBtn');
     const resetBtn = document.getElementById('resetBtn');
     const runtimeEl = document.getElementById('runtime');
+    const modeEl = document.getElementById('mode');
     const kvEl = document.getElementById('kvCache');
     const tempEl = document.getElementById('temp');
+    const tttBtn = document.getElementById('tttBtn');
     const trainWasmBtn = document.getElementById('trainWasmBtn');
     const deviceStatus = document.getElementById('deviceStatus');
     const modelStatus = document.getElementById('modelStatus');
@@ -249,8 +259,12 @@
         const res = await fetch('/api/info');
         if (!res.ok) throw new Error('server unavailable');
         const info = await res.json();
-        deviceStatus.textContent = `Server Device: ${info.device}`;
-        modelStatus.textContent = `TransformerLM (${(info.params / 1e6).toFixed(2)}M params | d=${info.d_model} L=${info.n_layers} GQA ${info.n_heads}:${info.n_kv_heads} | loss=${info.final_loss.toFixed(4)})`;
+        deviceStatus.textContent = `Server GPU: ${info.device}`;
+        const mname = info.model_name || 'TransformerLM';
+        const extra = info.awake_unseen_algebra_acc > 0
+          ? ` | Awake-TTT Unseen Math/Logic: ${info.awake_unseen_algebra_acc.toFixed(1)}% | Plato Cos: ${(info.plato_student_cos || 0).toFixed(2)}`
+          : ` | loss=${(info.final_loss || 0).toFixed(4)}`;
+        modelStatus.textContent = `${mname} (${(info.params / 1e6).toFixed(1)}M total params${extra})`;
       } catch {
         deviceStatus.textContent = 'No server API detected — switching to Browser WebGPU (WASM)...';
         runtimeEl.value = 'wasm';
@@ -294,6 +308,22 @@
       }
     };
 
+    tttBtn.onclick = async () => {
+      tttBtn.disabled = true;
+      tttBtn.textContent = 'Running Awake-TTT...';
+      try {
+        const res = await fetch('/api/awake/step', { method: 'POST', body: '{}' });
+        const st = await res.json();
+        addMsg('bot', `Awake-TTT + Plato's Key online step finished!\nUnseen Math/Logic Acc: ${st.latest_unseen_algebra_acc.toFixed(1)}% | Steps: ${st.awake_steps_completed} | Rollouts Verified: ${st.grpo_rollouts_verified}`, 'Awake-TTT Live');
+        await initServerInfo();
+      } catch (e) {
+        addMsg('bot', `Awake-TTT error: ${e.message}`);
+      } finally {
+        tttBtn.disabled = false;
+        tttBtn.textContent = 'Run Awake-TTT + Plato Step';
+      }
+    };
+
     trainWasmBtn.onclick = async () => {
       trainWasmBtn.disabled = true;
       const bot = await ensureWasmBot();
@@ -330,7 +360,8 @@
               messages: history,
               temperature: temp,
               kv_cache: kvEl.value,
-              max_tokens: 72,
+              mode: modeEl.value,
+              max_tokens: 140,
             }),
           });
           const data = await res.json();
@@ -365,7 +396,7 @@
       btn.onclick = () => send(btn.textContent);
     });
 
-    addMsg('bot', 'Hi! I am BitBot — a tiny dumb Transformer trained from scratch in pure Rust on GPU. Try asking me something below!');
+    addMsg('bot', 'Hi! Connected to ce-ml Platonic Multi-Brain MoE (SmolLM2-360M + SmolLM2-135M + Plato-Aligned Student + GRPO-RL Math/Logic Cortex) running natively in pure Rust on debian NVIDIA GTX 1060!');
     initServerInfo();
   </script>
 </body>

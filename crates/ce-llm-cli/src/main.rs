@@ -21,6 +21,7 @@ struct ChatReq<'a> {
     temperature: f32,
     kv_cache: &'a str,
     max_tokens: usize,
+    mode: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +32,8 @@ struct ChatResp {
     vram_bytes: usize,
     kv_cache: String,
     device: String,
+    #[serde(default)]
+    mode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +47,14 @@ struct InfoResp {
     n_kv_heads: usize,
     steps: usize,
     final_loss: f32,
+    #[serde(default)]
+    model_name: String,
+    #[serde(default)]
+    awake_unseen_algebra_acc: f32,
+    #[serde(default)]
+    plato_student_cos: f32,
+    #[serde(default)]
+    plato_t1_t2_cos: f32,
 }
 
 fn http_request(host: &str, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<String> {
@@ -95,8 +106,14 @@ fn print_status(host: &str) -> bool {
             Ok(info) => {
                 println!("ce-llm connected -> http://{host}");
                 println!("  Remote GPU : {}", info.device);
+                let name = if info.model_name.is_empty() {
+                    "TransformerLM".to_string()
+                } else {
+                    info.model_name
+                };
                 println!(
-                    "  Model      : TransformerLM ({:.2}M params | d={} L={} GQA {}:{} | vocab={})",
+                    "  Model      : {} ({:.2}M params | d={} L={} GQA {}:{} | vocab={})",
+                    name,
                     info.params as f64 / 1e6,
                     info.d_model,
                     info.n_layers,
@@ -104,10 +121,23 @@ fn print_status(host: &str) -> bool {
                     info.n_kv_heads,
                     info.vocab_size
                 );
-                println!(
-                    "  Training   : {} steps | final_loss={:.4}",
-                    info.steps, info.final_loss
-                );
+                if info.awake_unseen_algebra_acc > 0.0 {
+                    println!(
+                        "  Awake-TTT  : {} online RL steps | Unseen Algebra Acc: {:.1}%",
+                        info.steps, info.awake_unseen_algebra_acc
+                    );
+                } else {
+                    println!(
+                        "  Training   : {} steps | final_loss={:.4}",
+                        info.steps, info.final_loss
+                    );
+                }
+                if info.plato_t1_t2_cos > 0.0 {
+                    println!(
+                        "  Plato's Key: 360M<->135M Unseen Cos={:.3} | Aligned Student<->Teachers Cos={:.3}",
+                        info.plato_t1_t2_cos, info.plato_student_cos
+                    );
+                }
                 true
             }
             Err(e) => {
@@ -129,12 +159,14 @@ fn send_chat(
     temp: f32,
     kv_cache: &str,
     max_tokens: usize,
+    mode: &str,
 ) -> Result<ChatResp, String> {
     let req = ChatReq {
         messages: history,
         temperature: temp,
         kv_cache,
         max_tokens,
+        mode,
     };
     let json = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
     let body = http_request(host, "POST", "/api/chat", Some(&json)).map_err(|e| e.to_string())?;
@@ -148,9 +180,10 @@ fn main() {
         .or_else(|| std::env::var("CE_LLM_HOST").ok())
         .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let mut kv_cache = parse_flag(&args, "--kv").unwrap_or_else(|| "prealloc_flash".to_string());
+    let mut mode = parse_flag(&args, "--mode").unwrap_or_else(|| "brain".to_string());
     let mut temp: f32 = parse_flag(&args, "--temp")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0.1);
+        .unwrap_or(0.2);
 
     let cmd = args
         .get(1)
@@ -164,12 +197,29 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "plato" => {
+            match http_request(&host, "GET", "/api/plato", None) {
+                Ok(b) => println!("{b}"),
+                Err(e) => { eprintln!("Error: {e}"); std::process::exit(1); }
+            }
+        }
+        "awake" => {
+            match http_request(&host, "GET", "/api/awake", None) {
+                Ok(b) => println!("{b}"),
+                Err(e) => { eprintln!("Error: {e}"); std::process::exit(1); }
+            }
+        }
+        "ttt" => {
+            match http_request(&host, "POST", "/api/awake/step", Some(b"{}")) {
+                Ok(b) => println!("{b}"),
+                Err(e) => { eprintln!("Error: {e}"); std::process::exit(1); }
+            }
+        }
         "ask" => {
-            // Collect non-flag positional words after "ask"
             let mut prompt_parts = Vec::new();
             let mut i = 2;
             while i < args.len() {
-                if matches!(args[i].as_str(), "--host" | "--kv" | "--temp") {
+                if matches!(args[i].as_str(), "--host" | "--kv" | "--temp" | "--mode") {
                     i += 2;
                     continue;
                 }
@@ -178,18 +228,19 @@ fn main() {
             }
             let prompt = prompt_parts.join(" ");
             if prompt.is_empty() {
-                eprintln!("Usage: ce-llm ask \"your prompt here\" [--kv prealloc_flash|int8|paged|sliding_sink] [--temp 0.0]");
+                eprintln!("Usage: ce-llm ask \"your prompt\" [--mode brain|smollm2|math-rl] [--kv h2o_int8|prealloc_flash|int8] [--temp 0.2]");
                 std::process::exit(1);
             }
             let hist = vec![Message {
                 role: "user".into(),
                 content: prompt,
             }];
-            match send_chat(&host, &hist, temp, &kv_cache, 72) {
+            match send_chat(&host, &hist, temp, &kv_cache, 128, &mode) {
                 Ok(r) => {
                     println!("{}", r.reply);
                     eprintln!(
-                        "  [{} | {} tok @ {:.1} tok/s | KV {:.1} KB | {}]",
+                        "  [mode={} | {} | {} tok @ {:.1} tok/s | KV {:.1} KB | {}]",
+                        if r.mode.is_empty() { &mode } else { &r.mode },
                         r.kv_cache,
                         r.tokens,
                         r.tok_per_sec,
@@ -208,7 +259,7 @@ fn main() {
                 std::process::exit(1);
             }
             println!(
-                "Commands: /reset, /kv <h2o_int8|prealloc_flash|int8|paged|sliding_sink|concat>, /temp <f32>, /quit\n"
+                "Commands: /mode <brain|moe|smollm2-360m|smollm2|math-rl>, /plato, /awake, /ttt, /kv <h2o_int8|prealloc_flash|int8|paged|sliding_sink>, /temp <f32>, /reset, /quit\n"
             );
             let mut history: Vec<Message> = Vec::new();
             let stdin = io::stdin();
@@ -232,6 +283,33 @@ fn main() {
                     println!("[history cleared]");
                     continue;
                 }
+                if input == "/plato" {
+                    match http_request(&host, "GET", "/api/plato", None) {
+                        Ok(b) => println!("{b}"),
+                        Err(e) => eprintln!("Error: {e}"),
+                    }
+                    continue;
+                }
+                if input == "/awake" {
+                    match http_request(&host, "GET", "/api/awake", None) {
+                        Ok(b) => println!("{b}"),
+                        Err(e) => eprintln!("Error: {e}"),
+                    }
+                    continue;
+                }
+                if input == "/ttt" {
+                    println!("[triggering live Awake-TTT online RL step on debian GPU...]");
+                    match http_request(&host, "POST", "/api/awake/step", Some(b"{}")) {
+                        Ok(b) => println!("{b}"),
+                        Err(e) => eprintln!("Error: {e}"),
+                    }
+                    continue;
+                }
+                if let Some(m) = input.strip_prefix("/mode ") {
+                    mode = m.trim().to_string();
+                    println!("[mode -> {mode}]");
+                    continue;
+                }
                 if let Some(new_kv) = input.strip_prefix("/kv ") {
                     kv_cache = new_kv.trim().to_string();
                     println!("[kv_cache -> {kv_cache}]");
@@ -249,11 +327,12 @@ fn main() {
                     role: "user".into(),
                     content: input.to_string(),
                 });
-                match send_chat(&host, &history, temp, &kv_cache, 72) {
+                match send_chat(&host, &history, temp, &kv_cache, 128, &mode) {
                     Ok(r) => {
                         println!("{}", r.reply);
                         println!(
-                            "  [{} | {} tok @ {:.1} tok/s | KV {:.1} KB | {}]\n",
+                            "  [mode={} | {} | {} tok @ {:.1} tok/s | KV {:.1} KB | {}]\n",
+                            if r.mode.is_empty() { &mode } else { &r.mode },
                             r.kv_cache,
                             r.tokens,
                             r.tok_per_sec,
