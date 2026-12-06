@@ -575,11 +575,22 @@ fn cmd_kv_bench(args: &[String]) -> Result<()> {
             &mut baseline_bytes,
             false,
         )?;
+        bench_std(
+            "7. GQA (8:2) H2O+Sink INT8",
+            &gqa,
+            KvCacheKind::H2oInt8 {
+                sink_len: 4,
+                heavy_len: 60,
+                recent_len: 64,
+            },
+            &mut baseline_bytes,
+            false,
+        )?;
 
         // DeepSeek MLA variants!
         for (label, mla_kind) in [
-            ("7. DeepSeek MLA (FP32 Absorbed)", MlaCacheKind::Fp32 { capacity: cap }),
-            ("8. DeepSeek MLA (INT8 Absorbed)", MlaCacheKind::Int8 { capacity: cap }),
+            ("8. DeepSeek MLA (FP32 Absorbed)", MlaCacheKind::Fp32 { capacity: cap }),
+            ("9. DeepSeek MLA (INT8 Absorbed)", MlaCacheKind::Int8 { capacity: cap }),
         ] {
             no_grad(|| -> Result<()> {
                 let mut cache = mla.new_mla_cache(mla_kind, 1, &device);
@@ -659,6 +670,7 @@ fn cmd_eval_suite(args: &[String]) -> Result<()> {
     let n_layers = parse_usize_arg(args, "--layers", 4);
     let vocab_target = parse_usize_arg(args, "--vocab", 640);
     let eval_points = parse_usize_arg(args, "--eval-points", 4);
+    let use_muon = args.iter().any(|a| a == "--muon");
     let out_dir = PathBuf::from(parse_str_arg(args, "--out", "checkpoints"));
 
     let data_arg = parse_str_arg(args, "--data", "");
@@ -681,6 +693,7 @@ fn cmd_eval_suite(args: &[String]) -> Result<()> {
         n_layers,
         vocab_target,
         eval_points,
+        use_muon,
         out_dir: Some(out_dir.clone()),
         verbose: true,
     };

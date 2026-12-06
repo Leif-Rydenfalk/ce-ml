@@ -1,0 +1,14 @@
+[package]
+name = "ce-dist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ce-tensor.workspace = true
+ce-nn.workspace = true
+ce-train.workspace = true
+ce-infer.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -576,10 +576,10 @@ fn is_coherent_reply(reply: &str) -> bool {
     let clean_words = words
         .iter()
         .filter(|w| {
-            let stripped = w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '\'' | '"' | '(' | ')' | '-' | '+' | '*'));
-            !stripped.is_empty()
-                && stripped.len() <= 22
-                && stripped.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '\'' || c == '/' || c == '.')
+            let stripped = w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | '\'' | '"' | '(' | ')' | '-' | '+' | '*' | '=' | '<' | '>'));
+            (!stripped.is_empty() || w.chars().all(|c| matches!(c, '+' | '-' | '*' | '=' | '<' | '>' | ':' | '/')))
+                && stripped.len() <= 24
+                && stripped.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\'' | '/' | '.' | '_' | ':' | '='))
         })
         .count();
     if (clean_words as f32 / words.len() as f32) < 0.80 {
@@ -732,7 +732,7 @@ fn eval_word_math_lean_suite(
             tokenizer,
             Some(SYSTEM_PROMPT),
             GenerateConfig {
-                max_new_tokens: 56,
+                max_new_tokens: 72,
                 stop_tokens: Vec::new(),
                 sampling: SamplingConfig::greedy(),
             },

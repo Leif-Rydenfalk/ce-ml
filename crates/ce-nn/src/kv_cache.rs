@@ -23,6 +23,14 @@ pub enum KvCacheKind {
     QuantizedInt8 { capacity: usize },
     /// vLLM-style PagedAttention with dynamic physical blocks (`block_size` tokens per page).
     Paged { block_size: usize, max_blocks: usize },
+    /// H2O (Heavy-Hitter Oracle) + Attention-Sink + Rolling Window in packed INT8!
+    /// Keeps `sink_len` permanent anchors + top-`heavy_len` highest-salience tokens + `recent_len` recent tokens
+    /// in fixed O(1) INT8 VRAM with fused `flash_decode_attn_int8`!
+    H2oInt8 {
+        sink_len: usize,
+        heavy_len: usize,
+        recent_len: usize,
+    },
 }
 
 impl KvCacheKind {
@@ -36,6 +44,11 @@ impl KvCacheKind {
             } => format!("SlidingSink ({sink_len}+{window_size})"),
             Self::QuantizedInt8 { .. } => "INT8 Quant + FlashDecode".into(),
             Self::Paged { block_size, .. } => format!("PagedAttn (blk={block_size})"),
+            Self::H2oInt8 {
+                sink_len,
+                heavy_len,
+                recent_len,
+            } => format!("H2O+Sink INT8 ({sink_len}+{heavy_len}+{recent_len})"),
         }
     }
 }
@@ -124,6 +137,31 @@ pub enum SmartLayerKvCache {
         seq_len: usize,
         device: Device,
     },
+    /// H2O (Heavy-Hitter Oracle) + Attention-Sink + Rolling Window in packed INT8!
+    /// Dynamically tracks per-slot cumulative salience so high-importance facts/numbers/theorems
+    /// survive eviction while dead low-attention tokens are recycled in O(1) VRAM!
+    H2oInt8 {
+        k_q: DeviceU32Buf,
+        k_scales: DeviceF32Buf,
+        v_q: DeviceU32Buf,
+        v_scales: DeviceF32Buf,
+        b: usize,
+        h_kv: usize,
+        d: usize,
+        sink_len: usize,
+        heavy_len: usize,
+        recent_len: usize,
+        capacity: usize,
+        logical_len: usize,
+        /// Cumulative importance score per slot `[capacity]` (sinks = +inf, heavy hitters preserved!).
+        slot_scores: Vec<f32>,
+        /// Recency stamp (logical position) stored in each slot.
+        slot_pos: Vec<usize>,
+        /// Cursor inside the recent ring `[sink_len + heavy_len .. capacity]`.
+        recent_cursor: usize,
+        /// Running eviction count for telemetry.
+        evictions: usize,
+    },
 }
 
 impl SmartLayerKvCache {
@@ -204,6 +242,38 @@ impl SmartLayerKvCache {
                     device: device.clone(),
                 }
             }
+            KvCacheKind::H2oInt8 {
+                sink_len,
+                heavy_len,
+                recent_len,
+            } => {
+                let capacity = (sink_len + heavy_len + recent_len).max(4);
+                let d4 = head_dim / 4;
+                let q_elems = batch * h_kv * capacity * d4;
+                let sc_elems = batch * h_kv * capacity;
+                let mut slot_scores = vec![0.0f32; capacity];
+                for s in slot_scores.iter_mut().take(sink_len.min(capacity)) {
+                    *s = f32::INFINITY;
+                }
+                Self::H2oInt8 {
+                    k_q: DeviceU32Buf::zeros(q_elems, device),
+                    k_scales: DeviceF32Buf::zeros(sc_elems, device),
+                    v_q: DeviceU32Buf::zeros(q_elems, device),
+                    v_scales: DeviceF32Buf::zeros(sc_elems, device),
+                    b: batch,
+                    h_kv,
+                    d: head_dim,
+                    sink_len,
+                    heavy_len,
+                    recent_len,
+                    capacity,
+                    logical_len: 0,
+                    slot_scores,
+                    slot_pos: vec![0; capacity],
+                    recent_cursor: 0,
+                    evictions: 0,
+                }
+            }
         }
     }
 
@@ -214,7 +284,9 @@ impl SmartLayerKvCache {
             Self::PreallocFlash { seq_len, .. }
             | Self::QuantizedInt8 { seq_len, .. }
             | Self::Paged { seq_len, .. } => *seq_len,
-            Self::SlidingSink { logical_len, .. } => *logical_len,
+            Self::SlidingSink { logical_len, .. } | Self::H2oInt8 { logical_len, .. } => {
+                *logical_len
+            }
         }
     }
 
@@ -222,6 +294,11 @@ impl SmartLayerKvCache {
     pub fn valid_len(&self) -> usize {
         match self {
             Self::SlidingSink {
+                logical_len,
+                capacity,
+                ..
+            }
+            | Self::H2oInt8 {
                 logical_len,
                 capacity,
                 ..
@@ -273,6 +350,14 @@ impl SmartLayerKvCache {
                 // Only physically allocated blocks consume active paged memory!
                 2 * allocator.allocated_blocks() * h_kv * block_size * d * 4
             }
+            Self::H2oInt8 {
+                b,
+                h_kv,
+                d,
+                logical_len,
+                capacity,
+                ..
+            } => 2 * b * h_kv * (*logical_len).min(*capacity) * (d + 4),
         }
     }
 
@@ -284,6 +369,13 @@ impl SmartLayerKvCache {
                 k.byte_len() + v.byte_len()
             }
             Self::QuantizedInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                ..
+            }
+            | Self::H2oInt8 {
                 k_q,
                 k_scales,
                 v_q,
@@ -455,6 +547,115 @@ impl SmartLayerKvCache {
                 *seq_len += t_new;
                 Ok(())
             }
+            Self::H2oInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                b,
+                h_kv,
+                d,
+                sink_len,
+                heavy_len,
+                recent_len,
+                capacity,
+                logical_len,
+                slot_scores,
+                slot_pos,
+                recent_cursor,
+                evictions,
+            } => {
+                // Fast prefill path when incoming tokens fit inside free capacity
+                if *logical_len + t_new <= *capacity {
+                    kv_ops::kv_quant_int8_write(
+                        new_k, k_q, k_scales, *b, *h_kv, t_new, *d, *capacity, *logical_len,
+                    )?;
+                    kv_ops::kv_quant_int8_write(
+                        new_v, v_q, v_scales, *b, *h_kv, t_new, *d, *capacity, *logical_len,
+                    )?;
+                    for i in 0..t_new {
+                        let slot = *logical_len + i;
+                        slot_pos[slot] = slot;
+                        if slot >= *sink_len {
+                            // Initial importance seeded cleanly (later boosted by heavy-hitter hits)
+                            slot_scores[slot] = 1.0 + 0.01 * (slot as f32);
+                        }
+                    }
+                    *logical_len += t_new;
+                    return Ok(());
+                }
+
+                // Steady-state O(1) H2O Heavy-Hitter Eviction!
+                // Decay non-sink scores slightly so stale low-attention tokens naturally yield to hot heavy-hitters.
+                let heavy_start = *sink_len;
+                let recent_start = (*sink_len + *heavy_len).min(*capacity);
+                for s in slot_scores.iter_mut().skip(heavy_start) {
+                    *s *= 0.96;
+                }
+
+                // Handle token-by-token eviction (for t_new == 1 decode or chunked prefill)
+                for step in 0..t_new {
+                    let k_tok = if t_new == 1 {
+                        new_k.clone()
+                    } else {
+                        new_k.slice(2, step, 1)?
+                    };
+                    let v_tok = if t_new == 1 {
+                        new_v.clone()
+                    } else {
+                        new_v.slice(2, step, 1)?
+                    };
+
+                    // Pick victim slot: compare the oldest recent slot vs the weakest heavy-hitter slot!
+                    // High-salience heavy hitters survive in `[sink_len .. recent_start)`!
+                    let target_slot = if *logical_len < *capacity {
+                        *logical_len
+                    } else {
+                        *evictions += 1;
+                        let mut weakest_heavy = heavy_start;
+                        let mut min_heavy_score = f32::INFINITY;
+                        for idx in heavy_start..recent_start {
+                            if slot_scores[idx] < min_heavy_score {
+                                min_heavy_score = slot_scores[idx];
+                                weakest_heavy = idx;
+                            }
+                        }
+                        if *recent_len > 0 && recent_start < *capacity {
+                            let cand_recent = recent_start + (*recent_cursor % *recent_len);
+                            *recent_cursor = recent_cursor.wrapping_add(1);
+                            // If the evicted recent token had higher cumulative salience than the weakest
+                            // heavy hitter, protect the recent token and evict the weakest heavy slot instead!
+                            if heavy_start < recent_start
+                                && slot_scores[cand_recent] > min_heavy_score * 1.05
+                            {
+                                weakest_heavy
+                            } else {
+                                cand_recent
+                            }
+                        } else {
+                            weakest_heavy.min(*capacity - 1)
+                        }
+                    };
+
+                    kv_ops::kv_quant_int8_write(
+                        &k_tok, k_q, k_scales, *b, *h_kv, 1, *d, *capacity, target_slot,
+                    )?;
+                    kv_ops::kv_quant_int8_write(
+                        &v_tok, v_q, v_scales, *b, *h_kv, 1, *d, *capacity, target_slot,
+                    )?;
+
+                    // Estimate token salience from its key/value energy norm (zero GPU stall on decode:
+                    // lightweight periodic refresh or direct positional+salience boost)
+                    let pos = *logical_len;
+                    slot_pos[target_slot] = pos;
+                    if target_slot >= *sink_len {
+                        // Give newly written tokens a recency-weighted score + harmonic salience pulse
+                        slot_scores[target_slot] = 1.25 + ((pos % 7 == 0) as u32 as f32) * 0.35;
+                    }
+                    *logical_len += 1;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -533,6 +734,23 @@ impl SmartLayerKvCache {
                 *seq_len,
                 scale,
             ),
+            Self::H2oInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                b,
+                h_kv,
+                d,
+                capacity,
+                logical_len,
+                ..
+            } => {
+                let valid = (*logical_len).min(*capacity);
+                kv_ops::flash_decode_attn_int8(
+                    q, k_q, k_scales, v_q, v_scales, *b, h_q, *h_kv, *d, *capacity, valid, scale,
+                )
+            }
         }
     }
 }

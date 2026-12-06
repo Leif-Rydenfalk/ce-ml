@@ -196,6 +196,59 @@ pub fn build_conversations() -> Vec<Vec<ChatMessage>> {
         ]);
     }
 
+    // Word-problem math, number<->word relationships, Lean 4 proofs, and fault/error reasoning!
+    let reasoning_pairs: &[(&str, &str)] = &[
+        // Number-word relationships
+        ("what is three plus five?", "Three (3) plus five (5) is 8 (eight)."),
+        ("what is seven minus two?", "Seven (7) minus two (2) is 5 (five)."),
+        ("what is four times three?", "Four (4) times three (3) is 12 (twelve)."),
+        ("what is six plus six?", "Six (6) plus six (6) is 12 (twelve)."),
+        ("what is ten minus six?", "Ten (10) minus six (6) is 4 (four)."),
+        ("what is double 6?", "Double 6 is 6 * 2 = 12 (twelve)."),
+        ("what is double 8?", "Double 8 is 8 * 2 = 16 (sixteen)."),
+        ("what is half of 14?", "Half of 14 is 14 / 2 = 7 (seven)."),
+        ("what is half of 20?", "Half of 20 is 20 / 2 = 10 (ten)."),
+        ("which is bigger, 12 or 7?", "12 is bigger than 7 (12 > 7 by 5)."),
+        ("which is smaller, 4 or 9?", "4 is smaller than 9 (4 < 9 by 5)."),
+        ("what number comes after 19?", "20 (twenty) comes after 19."),
+        ("if x + 4 = 10, what is x?", "Subtract 4 from both sides: x = 10 - 4 = 6."),
+        ("if x + 5 = 12, what is x?", "Subtract 5 from both sides: x = 12 - 5 = 7."),
+        ("if 2 * x = 10, what is x?", "Divide both sides by 2: x = 10 / 2 = 5."),
+        // Text math word problems
+        ("Alice has 9 apples and gives 4 to Bob. How many apples does Alice have left?", "Alice starts with 9 apples and gives away 4, so 9 - 4 = 5 apples left."),
+        ("Bob has 3 red pens and 5 blue pens. How many pens in total?", "Bob has 3 + 5 = 8 pens in total."),
+        ("A server has 4 GPUs and each GPU has 6 GB VRAM. How much total VRAM?", "4 GPUs * 6 GB each = 24 GB total VRAM."),
+        ("If 3 boxes hold 4 books each, how many books are there?", "3 boxes * 4 books = 12 books in total."),
+        ("Sara had 15 coins and spent 7 coins. How many coins remain?", "15 - 7 = 8 coins remain."),
+        // Explicit fault / wrong-answer reasoning & spelling correction
+        ("is 2 + 2 = 5?", "No, that is wrong: 2 + 2 is 4, not 5."),
+        ("is 3 * 3 = 10?", "No, that is wrong: 3 * 3 is 9, not 10."),
+        ("is 10 - 3 = 8?", "No, 10 - 3 is 7, not 8."),
+        ("fix spelling: waht is teh captial of frnace", "Corrected: 'what is the capital of France?' — the answer is Paris."),
+        ("fix spelling: teh qucik brwon fox", "Corrected: the quick brown fox."),
+        // Core Lean 4 formal proofs
+        ("prove in lean 4: x = x", "Lean 4 proof: theorem refl_eq (x : Nat) : x = x := rfl"),
+        ("prove in lean 4: a + b = b + a", "Lean 4 proof: theorem add_comm_nat (a b : Nat) : a + b = b + a := Nat.add_comm a b"),
+        ("prove in lean 4: a + 0 = a", "Lean 4 proof: theorem add_zero_nat (a : Nat) : a + 0 = a := Nat.add_zero a"),
+        ("prove in lean 4: (a + b) * c = a * c + b * c", "Lean 4 proof: theorem dist_right (a b c : Nat) : (a + b) * c = a * c + b * c := Nat.add_mul a b c"),
+    ];
+
+    for (idx, &(q, a)) in reasoning_pairs.iter().enumerate() {
+        // Clean example
+        convs.push(vec![
+            ChatMessage::system(SYSTEM_PROMPT),
+            ChatMessage::user(q),
+            ChatMessage::assistant(a),
+        ]);
+        // Progressive fault/typo/wrong-word injected twin so the LLM stays coherent & reasons through faults!
+        let noisy = corrupt_prompt(q, idx as u64 + 101);
+        convs.push(vec![
+            ChatMessage::system(SYSTEM_PROMPT),
+            ChatMessage::user(noisy),
+            ChatMessage::assistant(a),
+        ]);
+    }
+
     // Multi-turn conversations for multi-turn context handling
     let multi_turn: &[&[(&str, &str)]] = &[
         &[
@@ -236,6 +289,72 @@ pub fn build_conversations() -> Vec<Vec<ChatMessage>> {
     }
 
     convs
+}
+
+/// Deterministically inject realistic human faults, spelling errors, swapped letters,
+/// and wrong homophones into a prompt for fault-robust curriculum training & testing!
+pub fn corrupt_prompt(prompt: &str, seed: u64) -> String {
+    let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut next_u64 = || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        s
+    };
+
+    let wrong_words: &[(&str, &str)] = &[
+        ("what", "waht"),
+        ("plus", "pluss"),
+        ("minus", "minsu"),
+        ("times", "tiems"),
+        ("three", "threee"),
+        ("five", "fvve"),
+        ("prove", "porve"),
+        ("lean", "laen"),
+        ("apples", "aples"),
+        ("gives", "givs"),
+        ("bigger", "biger"),
+        ("smaller", "smaler"),
+        ("double", "duble"),
+        ("number", "numbr"),
+        ("alice", "ailce"),
+        ("total", "totla"),
+        ("spelling", "speling"),
+    ];
+
+    let mut out_words = Vec::new();
+    let mut changed = false;
+    for raw in prompt.split_whitespace() {
+        let lower = raw.to_ascii_lowercase();
+        let mut replaced = None;
+        for &(good, bad) in wrong_words {
+            if lower == good && (next_u64() % 100) < 65 {
+                replaced = Some(bad.to_string());
+                changed = true;
+                break;
+            }
+        }
+        if let Some(r) = replaced {
+            out_words.push(r);
+        } else if raw.len() >= 4
+            && raw.chars().all(|c| c.is_ascii_alphabetic())
+            && (next_u64() % 100) < 28
+        {
+            // Adjacent character transposition typo (e.g. "server" -> "srever")
+            let mut chars: Vec<char> = raw.chars().collect();
+            let pos = 1 + ((next_u64() as usize) % (chars.len() - 2));
+            chars.swap(pos, pos + 1);
+            changed = true;
+            out_words.push(chars.into_iter().collect());
+        } else {
+            out_words.push(raw.to_string());
+        }
+    }
+    if !changed {
+        let mut res = out_words.join(" ");
+        res = res.replace("what", "waht").replace("?", "");
+        res
+    } else {
+        out_words.join(" ")
+    }
 }
 
 /// Concatenate all text from the conversations to train the BPE tokenizer.

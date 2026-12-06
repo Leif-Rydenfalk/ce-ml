@@ -208,7 +208,7 @@ fn main() {
                 std::process::exit(1);
             }
             println!(
-                "Commands: /reset, /kv <prealloc_flash|int8|paged|sliding_sink|concat>, /temp <f32>, /quit\n"
+                "Commands: /reset, /kv <h2o_int8|prealloc_flash|int8|paged|sliding_sink|concat>, /temp <f32>, /quit\n"
             );
             let mut history: Vec<Message> = Vec::new();
             let stdin = io::stdin();

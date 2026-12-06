@@ -20,6 +20,7 @@ Zero PyTorch, zero Candle, zero Burn, zero external ML runtimes — every tensor
 | `ce-reason` | Tiny Recursive Reasoning Model (**TRM**, Samsung SAIL 2025), procedural mini-ARC 2D visual grid benchmark, Rosetta/Platonic `LatentBridge`, and 3-system cooperative multimodal brain. |
 | `ce-brain` | Human-Brain Cortical Looped Multi-Transformer (**VisualCortex** + **MathCortex** + **LeanCortex** + **Prefrontal Continuous-Loop ACT Orchestrator**) communicating in raw continuous latent space + live **Test-Time Training (TTT)**. |
 | `ce-nano-silicon` | Co-designed hardware+software `nano-silicon` Nano-LLM loop connecting `ce-ml` with real NMOS/PMOS transistors (`SiCore-AI32` in `ce-silicon`) across `SiCore-AI32`, Apple M1 CPU, and `debian` GTX 1060 GPU. |
+| `ce-dist` | Project ALICE distributed trainer (**Decoupled DiLoCo + INT8 Pseudo-Gradients + Muon**, `90–100×` less WAN traffic) & pipeline-sharded distributed inference (`stage0 -> INT8 -> stage1`) over `ce-net`. |
 
 ---
 
@@ -76,8 +77,9 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 | 4. GQA (8:2) SlidingSink (4+124) | 256.0 KB | **34.1x** | **433.6 tok/s** | 256.0 KB | **66.1x** | **343.6 tok/s** |
 | 5. GQA (8:2) INT8 Quant + FlashDecode | 613.7 KB | **14.2x** | **402.5 tok/s** | 1,189.7 KB | **14.2x** | 278.4 tok/s |
 | 6. GQA (8:2) PagedAttn (blk=16) | 2,208.0 KB | 4.0x | 298.4 tok/s | 4,256.0 KB | 4.0x | 204.3 tok/s |
-| 7. DeepSeek MLA (FP32 Absorbed) | 1,091.0 KB | **8.0x** | 278.6 tok/s | 2,115.0 KB | **8.0x** | 263.0 tok/s |
-| 8. DeepSeek MLA (INT8 Absorbed) | 494.4 KB | **17.7x** | 283.9 tok/s | 958.4 KB | **17.7x** | **297.7 tok/s** |
+| **7. GQA (8:2) H2O+Sink INT8 (4+60+64)** | **72.0 KB** | **121.2x** | **459.1 tok/s** | **72.0 KB** | **235.0x** | **387.5 tok/s** |
+| 8. DeepSeek MLA (FP32 Absorbed) | 1,091.0 KB | **8.0x** | 278.6 tok/s | 2,115.0 KB | **8.0x** | 263.0 tok/s |
+| 9. DeepSeek MLA (INT8 Absorbed) | 494.4 KB | **17.7x** | 283.9 tok/s | 958.4 KB | **17.7x** | **297.7 tok/s** |
 
 ### 3. Pascal GP106 Hardware-Matched Architecture (`d_model=512, L=8, H=8, ctx=1024`)
 
@@ -119,6 +121,15 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 | **`SiCore-AI32` Real CMOS Transistors (`1.79 GHz` SS)** | **823,319 tok/s** | `3.5657 -> 2.3734` (Simd64 live MOSFETs) | `0.00820 µJ/tok`, `2,811 GOPS/W`, `max_diff=0`, DRC PASS |
 | **Apple M1 CPU (`aarch64`)** | **179,674 tok/s** (W4A8) / `26,291 tok/s` (`ce-ml`) | `3.4786 -> 0.3026` | Native zero-launch overhead |
 | **`debian` NVIDIA GTX 1060 6GB (Vulkan WGSL)** | `487.2 tok/s` | **`3.4786 -> 0.1972`** | Launch-bound at `d=16` (vs `291 tok/s` at `d=512, L=8`) |
+
+### 8. Project ALICE Distributed Training & Pipeline Inference over `ce-net` (`ce-dist`)
+
+- **ALICE-Train (Live 2-Machine Decoupled DiLoCo + INT8 Pseudo-Gradients + Muon)**:
+  - Coordinator on `debian:8795` + `debian-gtx1060` (GTX 1060 GPU, `H=25` Muon steps in `3.26s`, `loss 5.95 -> 0.38`) + `macbook-m1` (Apple M1 over Tailscale/`ce-net`, `loss 6.88 -> 1.45`).
+  - **WAN Bandwidth Reduction**: **`1,634.5 KB` vs `159.6 MB` DDP (`100.0×` less WAN traffic!)** with deterministic checkpoint CID (`alice-cid-6046f82042318337`).
+- **ALICE-Run (Live 2-Machine 14.16M-Param Pipeline-Sharded Inference)**:
+  - Split `TransformerLM` (`14.16M` params, `d=384, L=8`): Layers `0..4` on MacBook → **`12.0 KB` INT8 activation** (`4.0×` compressed vs `48.0 KB` FP32) over `ce-net` → Layers `4..8` + LM Head on `debian` GTX 1060 (`78.36 ms`) → **Exact top-token match (`top_tok=220`, `Match=true`)**.
+- Full architectural analysis: [docs/ALICE-DISTRIBUTED-ARCHITECTURE.md](docs/ALICE-DISTRIBUTED-ARCHITECTURE.md).
 
 ---
 

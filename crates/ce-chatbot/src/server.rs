@@ -213,6 +213,11 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerState) -> std:
             sink_len: 4,
             window_size: cap.saturating_sub(4).max(16),
         },
+        "h2o_int8" => KvCacheKind::H2oInt8 {
+            sink_len: 4,
+            heavy_len: (cap / 2).max(16),
+            recent_len: (cap / 2).saturating_sub(4).max(16),
+        },
         _ => KvCacheKind::PreallocFlash { capacity: cap },
     };
 

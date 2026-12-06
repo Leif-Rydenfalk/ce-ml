@@ -19,12 +19,13 @@ fn test_automated_training_and_llm_performance_improvement() {
 
     let cfg = EvalSuiteConfig {
         data_paths: vec![repo_readme],
-        steps: 220,
+        steps: 260,
         batch_size: 16,
         d_model: 96,
         n_layers: 3,
         vocab_target: 512,
         eval_points: 3,
+        use_muon: true,
         out_dir: None,
         verbose: true,
     };

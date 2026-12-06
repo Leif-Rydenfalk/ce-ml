@@ -10,6 +10,7 @@ members = [
     "crates/ce-llm-cli",
     "crates/ce-reason",
     "crates/ce-brain",
+    "crates/ce-dist",
 ]
 
 [workspace.package]
