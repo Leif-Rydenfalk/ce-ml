@@ -10,6 +10,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -198,6 +199,161 @@ pub struct UnifiedServer {
     pub web_dir: PathBuf,
     pub awake: Mutex<AwakeEngine>,
     pub plato: Mutex<PlatonicMoESystem>,
+    pub sparse_total_evals: AtomicUsize,
+    pub sparse_escalated_evals: AtomicUsize,
+}
+
+fn logit_stats(row: &[f32]) -> (f32, f32, usize, f32) {
+    let mut max_v = f32::NEG_INFINITY;
+    let mut second_v = f32::NEG_INFINITY;
+    let mut best_id = 0usize;
+    for (i, &x) in row.iter().enumerate() {
+        if x > max_v {
+            second_v = max_v;
+            max_v = x;
+            best_id = i;
+        } else if x > second_v {
+            second_v = x;
+        }
+    }
+    let lse = max_v + row.iter().map(|&x| (x - max_v).exp()).sum::<f32>().ln();
+    let margin = (max_v - second_v).max(0.0);
+    (margin, lse, best_id, max_v - lse)
+}
+
+/// Exact normalized Product-of-Experts log-probability fusion:
+/// `log q(v) = wa * log p_a(v) + wb * log p_b(v) - log Z`, guaranteeing `sum_v q(v) == 1.0`.
+fn fused_logprob_row(row_a: &[f32], row_b: &[f32], wa: f32, wb: f32, target_id: usize) -> (f32, usize, f32) {
+    let (_, lse_a, _, _) = logit_stats(row_a);
+    let (_, lse_b, _, _) = logit_stats(row_b);
+    let mut max_s = f32::NEG_INFINITY;
+    let mut best_id = 0usize;
+    let mut scores = Vec::with_capacity(row_a.len());
+    for i in 0..row_a.len() {
+        let s = wa * (row_a[i] - lse_a) + wb * (row_b[i] - lse_b);
+        if s > max_s {
+            max_s = s;
+            best_id = i;
+        }
+        scores.push(s);
+    }
+    let lse_z = max_s + scores.iter().map(|&s| (s - max_s).exp()).sum::<f32>().ln();
+    (scores[target_id] - lse_z, best_id, scores[best_id] - lse_z)
+}
+
+/// True Sparse Confidence-Gated Generation:
+/// Runs fast `SmolLM2-135M` prefill first; if `135M` is confident on the first response token
+/// (`margin >= 2.2`), decodes straight on `135M` (~60-68 tok/s, zero `360M` compute!).
+/// Only escalates to `SmolLM2-360M` when `135M` is uncertain (`margin < 2.2`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_sparse_platonic(
+    m135: &TransformerLM,
+    m360: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    device: &Device,
+    system: &str,
+    history: &[(String, String)],
+    kv_name: &str,
+    temperature: f32,
+    max_new: usize,
+    margin_threshold: f32,
+) -> Result<(String, usize, f32, usize, String, bool, f32)> {
+    let prompt_text = tok.format_chatml(system, history);
+    let mut prompt_ids = tok.encode(&prompt_text);
+    let max_ctx = m135.config.max_seq_len.min(m360.config.max_seq_len);
+    if prompt_ids.len() + max_new + 4 > max_ctx {
+        let keep = max_ctx.saturating_sub(max_new + 8).max(32);
+        let start = prompt_ids.len().saturating_sub(keep);
+        prompt_ids = prompt_ids[start..].to_vec();
+    }
+    let cap = (prompt_ids.len() + max_new + 4).min(max_ctx);
+    let kind = match kv_name {
+        "int8" => KvCacheKind::QuantizedInt8 { capacity: cap },
+        "paged" => KvCacheKind::Paged { block_size: 16, max_blocks: (cap + 15) / 16 },
+        "sliding_sink" => KvCacheKind::SlidingSink {
+            sink_len: 4,
+            window_size: cap.saturating_sub(4).max(32),
+        },
+        "h2o_int8" => KvCacheKind::H2oInt8 {
+            sink_len: 4,
+            heavy_len: (cap / 2).max(32),
+            recent_len: (cap / 2).saturating_sub(4).max(32),
+        },
+        _ => KvCacheKind::PreallocFlash { capacity: cap },
+    };
+
+    let vocab = m135.config.vocab_size;
+    let stop_im_end = tok.im_end_id;
+    let stop_eos = tok.eos_id;
+    let sampling = if temperature <= 1e-4 {
+        SamplingConfig::greedy()
+    } else {
+        SamplingConfig {
+            temperature,
+            top_k: 40,
+            top_p: 0.9,
+            repetition_penalty: 1.12,
+            seed: (Instant::now().elapsed().as_nanos() as u64) ^ 0x517cc1b727220a95,
+        }
+    };
+
+    let t0 = Instant::now();
+    let (generated, vram_bytes, escalated, first_margin) = no_grad(|| -> Result<(Vec<u32>, usize, bool, f32)> {
+        let mut cache135 = m135.new_smart_cache(kind, 1, device);
+        let logits135 = m135.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache135)?;
+        let last135 = logits135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+        let (margin, _, _, _) = logit_stats(&last135[..vocab]);
+
+        let mut sampler = NucleusSampler::new(sampling);
+        let mut hist = prompt_ids.clone();
+
+        if margin >= margin_threshold {
+            // FAST PATH: Stay on 135M (zero 360M compute!)
+            let mut next_tok = sampler.sample(&last135[..vocab], &hist);
+            let mut out = Vec::new();
+            for _ in 0..max_new {
+                if next_tok == stop_im_end || next_tok == stop_eos {
+                    break;
+                }
+                out.push(next_tok);
+                hist.push(next_tok);
+                if cache135.seq_len() + 1 >= max_ctx {
+                    break;
+                }
+                let step_logits = m135.forward_with_smart_cache(&[next_tok], 1, 1, &mut cache135)?.to_vec()?;
+                next_tok = sampler.sample(&step_logits[..vocab], &hist);
+            }
+            device.sync();
+            Ok((out, cache135.active_vram_bytes(), false, margin))
+        } else {
+            // ESCALATED PATH: Wake 360M!
+            drop(cache135);
+            let mut cache360 = m360.new_smart_cache(kind, 1, device);
+            let logits360 = m360.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache360)?;
+            let last360 = logits360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+            let mut next_tok = sampler.sample(&last360[..vocab], &hist);
+            let mut out = Vec::new();
+            for _ in 0..max_new {
+                if next_tok == stop_im_end || next_tok == stop_eos {
+                    break;
+                }
+                out.push(next_tok);
+                hist.push(next_tok);
+                if cache360.seq_len() + 1 >= max_ctx {
+                    break;
+                }
+                let step_logits = m360.forward_with_smart_cache(&[next_tok], 1, 1, &mut cache360)?.to_vec()?;
+                next_tok = sampler.sample(&step_logits[..vocab], &hist);
+            }
+            device.sync();
+            Ok((out, cache360.active_vram_bytes(), true, margin))
+        }
+    })?;
+
+    let dt = t0.elapsed().as_secs_f32().max(1e-5);
+    let reply = tok.decode(&generated).trim().to_string();
+    let tps = generated.len().max(1) as f32 / dt;
+    Ok((reply, generated.len(), tps, vram_bytes, kind.label(), escalated, first_margin))
 }
 
 /// Normalize a user's math/algebra/word-problem/logic query cleanly for our `MathLogicBrain`.
@@ -465,6 +621,23 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             let prep = state.plato.lock().unwrap().report.clone();
             send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&prep).unwrap())
         }
+        ("GET", "/api/sparse") => {
+            let tot = state.sparse_total_evals.load(Ordering::Relaxed);
+            let esc = state.sparse_escalated_evals.load(Ordering::Relaxed);
+            let pct = if tot > 0 { 100.0 * esc as f64 / tot as f64 } else { 0.0 };
+            let v = serde_json::json!({
+                "total": tot,
+                "escalated_to_360m": esc,
+                "fast_135m": tot.saturating_sub(esc),
+                "escalation_pct": pct
+            });
+            send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&v).unwrap())
+        }
+        ("POST", "/api/sparse/reset") => {
+            state.sparse_total_evals.store(0, Ordering::Relaxed);
+            state.sparse_escalated_evals.store(0, Ordering::Relaxed);
+            send_resp(stream, "200 OK", "application/json", b"{\"ok\":true}")
+        }
         ("GET", "/api/awake") => {
             let st = state.awake.lock().unwrap().status();
             send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&st).unwrap())
@@ -513,13 +686,16 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                 vec![(String::new(), Vec::new())]
             };
 
+            let is_dense_moe = model_name.eq_ignore_ascii_case("platonic-moe");
+            let is_sparse_moe = model_name.eq_ignore_ascii_case("sparse-platonic-moe");
+            let is_plato_inject = model_name.eq_ignore_ascii_case("platonic-inject");
             let active_model = if model_name.contains("360") {
                 &state.smol360_model
             } else {
                 &state.smol_model
             };
             let vocab = active_model.config.vocab_size;
-            let cap = active_model.config.max_seq_len;
+            let cap = active_model.config.max_seq_len.min(state.smol360_model.config.max_seq_len);
             let kind = match kv_name {
                 "prealloc_flash" | "fp32" => KvCacheKind::PreallocFlash { capacity: cap },
                 "h2o_int8" => KvCacheKind::H2oInt8 { sink_len: 4, heavy_len: 124, recent_len: 128 },
@@ -536,59 +712,169 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                     ids = ids[ids.len() - (cap - 2)..].to_vec();
                 }
                 let eval_res = no_grad(|| -> Result<(String, Vec<String>, Vec<Option<f32>>, Vec<Option<serde_json::Value>>)> {
-                    let mut cache = active_model.new_smart_cache(kind, 1, &state.device);
-                    let logits = active_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut cache)?;
-                    let lv = logits.to_vec()?;
                     let mut tokens_str = Vec::new();
                     let mut token_logprobs: Vec<Option<f32>> = Vec::new();
                     let mut top_logprobs: Vec<Option<serde_json::Value>> = Vec::new();
-                    if echo {
-                        tokens_str.push(state.smol_tok.decode(&[ids[0]]));
-                        token_logprobs.push(None);
-                        top_logprobs.push(None);
-                        for t in 1..ids.len() {
-                            let row = &lv[(t - 1) * vocab..t * vocab];
-                            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let lse = max_v + row.iter().map(|&x| (x - max_v).exp()).sum::<f32>().ln();
-                            let lp = row[ids[t] as usize] - lse;
-                            let best_id = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap_or(0);
-                            let best_lp = row[best_id] - lse;
-                            let tok_s = state.smol_tok.decode(&[ids[t]]);
-                            let best_s = state.smol_tok.decode(&[best_id as u32]);
-                            tokens_str.push(tok_s);
-                            token_logprobs.push(Some(lp));
-                            let mut map = serde_json::Map::new();
-                            map.insert(best_s, serde_json::json!(best_lp));
-                            top_logprobs.push(Some(serde_json::Value::Object(map)));
-                        }
-                    }
                     let mut gen_ids = Vec::new();
-                    if max_tokens > 0 {
-                        let last_row = &lv[(ids.len() - 1) * vocab..ids.len() * vocab];
-                        let max_v = last_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let lse = max_v + last_row.iter().map(|&x| (x - max_v).exp()).sum::<f32>().ln();
-                        let mut next = last_row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
-                        if echo {
-                            // OpenAI /v1/completions with echo=true & max_tokens>=1 appends the generated
-                            // token's logprob entry; lm_eval slices `[ctxlen:-1]` to drop this trailing slot!
-                            let gen_lp = last_row[next as usize] - lse;
-                            let gen_s = state.smol_tok.decode(&[next]);
-                            tokens_str.push(gen_s.clone());
-                            token_logprobs.push(Some(gen_lp));
-                            let mut map = serde_json::Map::new();
-                            map.insert(gen_s, serde_json::json!(gen_lp));
-                            top_logprobs.push(Some(serde_json::Value::Object(map)));
+
+                    if is_dense_moe || is_sparse_moe {
+                        // Fast 135M pass FIRST!
+                        let mut c135 = state.smol_model.new_smart_cache(kind, 1, &state.device);
+                        let lv135 = state.smol_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c135)?.to_vec()?;
+                        drop(c135);
+
+                        // Sparse confidence gate: check mean top-1/top-2 logit margin on tail tokens!
+                        let tail_start = ids.len().saturating_sub(8).max(1);
+                        let mut min_margin = f32::INFINITY;
+                        let mut sum_margin = 0.0f32;
+                        let mut cnt_margin = 0usize;
+                        for t in tail_start..ids.len() {
+                            let (m, _, _, _) = logit_stats(&lv135[(t - 1) * vocab..t * vocab]);
+                            if m < min_margin { min_margin = m; }
+                            sum_margin += m;
+                            cnt_margin += 1;
                         }
-                        for _ in 0..max_tokens {
-                            if next == state.smol_tok.eos_id || next == state.smol_tok.im_end_id {
-                                break;
+                        let mean_margin = if cnt_margin > 0 { sum_margin / cnt_margin as f32 } else { 0.0 };
+                        let wake_360 = if is_dense_moe {
+                            true
+                        } else {
+                            state.sparse_total_evals.fetch_add(1, Ordering::Relaxed);
+                            let esc = mean_margin < 2.2;
+                            if esc {
+                                state.sparse_escalated_evals.fetch_add(1, Ordering::Relaxed);
                             }
-                            gen_ids.push(next);
-                            if cache.seq_len() + 1 >= cap {
-                                break;
+                            esc
+                        };
+
+                        let lv360_opt = if wake_360 {
+                            let mut c360 = state.smol360_model.new_smart_cache(kind, 1, &state.device);
+                            let lv = state.smol360_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c360)?.to_vec()?;
+                            Some(lv)
+                        } else {
+                            None
+                        };
+
+                        if echo {
+                            tokens_str.push(state.smol_tok.decode(&[ids[0]]));
+                            token_logprobs.push(None);
+                            top_logprobs.push(None);
+                            for t in 1..ids.len() {
+                                let row135 = &lv135[(t - 1) * vocab..t * vocab];
+                                let (lp, best_id, best_lp) = if let Some(ref lv360) = lv360_opt {
+                                    let row360 = &lv360[(t - 1) * vocab..t * vocab];
+                                    fused_logprob_row(row360, row135, 0.78, 0.22, ids[t] as usize)
+                                } else {
+                                    let (_, lse, bid, blp) = logit_stats(row135);
+                                    (row135[ids[t] as usize] - lse, bid, blp)
+                                };
+                                tokens_str.push(state.smol_tok.decode(&[ids[t]]));
+                                token_logprobs.push(Some(lp));
+                                let mut map = serde_json::Map::new();
+                                map.insert(state.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
+                                top_logprobs.push(Some(serde_json::Value::Object(map)));
                             }
-                            let step = active_model.forward_with_smart_cache(&[next], 1, 1, &mut cache)?.to_vec()?;
-                            next = step[..vocab].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+                        }
+                        if max_tokens > 0 {
+                            let last135 = &lv135[(ids.len() - 1) * vocab..ids.len() * vocab];
+                            let (_, next_id, gen_lp) = if let Some(ref lv360) = lv360_opt {
+                                let last360 = &lv360[(ids.len() - 1) * vocab..ids.len() * vocab];
+                                fused_logprob_row(last360, last135, 0.78, 0.22, 0)
+                            } else {
+                                let (_, _, bid, blp) = logit_stats(last135);
+                                (blp, bid, blp)
+                            };
+                            if echo {
+                                let gen_s = state.smol_tok.decode(&[next_id as u32]);
+                                tokens_str.push(gen_s.clone());
+                                token_logprobs.push(Some(gen_lp));
+                                let mut map = serde_json::Map::new();
+                                map.insert(gen_s, serde_json::json!(gen_lp));
+                                top_logprobs.push(Some(serde_json::Value::Object(map)));
+                            }
+                            gen_ids.push(next_id as u32);
+                        }
+                    } else if is_plato_inject {
+                        // True Latent-Space Plato's Key Procrustes Layer-26->25 Injection (zero backprop!)
+                        let (tap_t1, tap_t2, key_clone) = {
+                            let pg = state.plato.lock().unwrap();
+                            (pg.tap_t1, pg.tap_t2, pg.key_t1_to_t2.clone())
+                        };
+                        let h360_all = state.smol360_model.hidden_at_layer(&ids, 1, ids.len(), tap_t1)?.to_vec()?;
+                        let d360 = state.smol360_model.config.d_model;
+                        let pos = ids.len().saturating_sub(2);
+                        let h360_pos = &h360_all[pos * d360..(pos + 1) * d360];
+                        let mapped = key_clone.transfer(h360_pos);
+                        let lv = state.smol_model
+                            .forward_with_layer_swap(&ids, 1, ids.len(), tap_t2, pos, &mapped, 0.25)?
+                            .to_vec()?;
+                        if echo {
+                            tokens_str.push(state.smol_tok.decode(&[ids[0]]));
+                            token_logprobs.push(None);
+                            top_logprobs.push(None);
+                            for t in 1..ids.len() {
+                                let row = &lv[(t - 1) * vocab..t * vocab];
+                                let (_, lse, best_id, best_lp) = logit_stats(row);
+                                tokens_str.push(state.smol_tok.decode(&[ids[t]]));
+                                token_logprobs.push(Some(row[ids[t] as usize] - lse));
+                                let mut map = serde_json::Map::new();
+                                map.insert(state.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
+                                top_logprobs.push(Some(serde_json::Value::Object(map)));
+                            }
+                        }
+                        if max_tokens > 0 {
+                            let last_row = &lv[(ids.len() - 1) * vocab..ids.len() * vocab];
+                            let (_, _, next_id, gen_lp) = logit_stats(last_row);
+                            if echo {
+                                let gen_s = state.smol_tok.decode(&[next_id as u32]);
+                                tokens_str.push(gen_s.clone());
+                                token_logprobs.push(Some(gen_lp));
+                                let mut map = serde_json::Map::new();
+                                map.insert(gen_s, serde_json::json!(gen_lp));
+                                top_logprobs.push(Some(serde_json::Value::Object(map)));
+                            }
+                            gen_ids.push(next_id as u32);
+                        }
+                    } else {
+                        let mut cache = active_model.new_smart_cache(kind, 1, &state.device);
+                        let logits = active_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut cache)?;
+                        let lv = logits.to_vec()?;
+                        if echo {
+                            tokens_str.push(state.smol_tok.decode(&[ids[0]]));
+                            token_logprobs.push(None);
+                            top_logprobs.push(None);
+                            for t in 1..ids.len() {
+                                let row = &lv[(t - 1) * vocab..t * vocab];
+                                let (_, lse, best_id, best_lp) = logit_stats(row);
+                                tokens_str.push(state.smol_tok.decode(&[ids[t]]));
+                                token_logprobs.push(Some(row[ids[t] as usize] - lse));
+                                let mut map = serde_json::Map::new();
+                                map.insert(state.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
+                                top_logprobs.push(Some(serde_json::Value::Object(map)));
+                            }
+                        }
+                        if max_tokens > 0 {
+                            let last_row = &lv[(ids.len() - 1) * vocab..ids.len() * vocab];
+                            let (_, _, next_u, gen_lp) = logit_stats(last_row);
+                            let mut next = next_u as u32;
+                            if echo {
+                                let gen_s = state.smol_tok.decode(&[next]);
+                                tokens_str.push(gen_s.clone());
+                                token_logprobs.push(Some(gen_lp));
+                                let mut map = serde_json::Map::new();
+                                map.insert(gen_s, serde_json::json!(gen_lp));
+                                top_logprobs.push(Some(serde_json::Value::Object(map)));
+                            }
+                            for _ in 0..max_tokens {
+                                if next == state.smol_tok.eos_id || next == state.smol_tok.im_end_id {
+                                    break;
+                                }
+                                gen_ids.push(next);
+                                if cache.seq_len() + 1 >= cap {
+                                    break;
+                                }
+                                let step = active_model.forward_with_smart_cache(&[next], 1, 1, &mut cache)?.to_vec()?;
+                                next = step[..vocab].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap_or(0);
+                            }
                         }
                     }
                     let gen_text = state.smol_tok.decode(&gen_ids);
@@ -686,42 +972,75 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             }
 
             let mut system = "You are a helpful, concise, accurate AI assistant running in pure Rust on an NVIDIA GTX 1060 GPU.".to_string();
-            let mut moe_trace = String::new();
             let mut math_cortex_line = String::new();
+            let mut math_direct_prefix: Option<String> = None;
             if req.mode == "brain" || req.mode == "moe" {
                 if let Some(eq) = extract_math_query(last_user) {
                     if let Ok((ans, conf, loops, raw_sp, _)) = state.awake.lock().unwrap().brain.solve_with_focus(&eq) {
-                        if conf >= 0.55 {
+                        if conf >= 0.45 {
                             let ans_str = format_class_answer(ans);
                             let sp = humanize_scratchpad(&raw_sp);
+                            math_direct_prefix = Some(format!("{ans_str} (computed via MathLogicCortex: {sp})"));
                             system.push_str(&format!(
-                                " IMPORTANT: Your dedicated Math & Logic Cortex already computed and verified the exact answer to `{eq}` as `{ans_str}` (steps: {sp}). State the answer `{ans_str}` clearly and briefly explain why in 1-2 short sentences."
+                                " The verified answer to `{eq}` is `{ans_str}` ({sp}). State `{ans_str}` clearly in 1 concise sentence."
                             ));
                             math_cortex_line = format!(" | MathLogicCortex({loops}/4 loops, {sp}, conf={:.0}%)", conf * 100.0);
                         }
                     }
                 }
-                if let Ok((_fused, trace)) = state.plato.lock().unwrap().moe_platonic_fusion(
-                    &state.smol360_model,
-                    &state.smol_model,
-                    &state.smol_tok,
-                    last_user,
-                ) {
-                    moe_trace = format!("{trace}{math_cortex_line}{focus_note}");
-                }
             }
 
             let max_new = req.max_tokens.clamp(1, 200);
+            if req.mode == "brain" || req.mode == "moe" {
+                // TRUE SPARSE PLATONIC ROUTING: Fast 135M by default (~60-68 tok/s), only wake 360M if uncertain!
+                match generate_sparse_platonic(
+                    &state.smol_model,
+                    &state.smol360_model,
+                    &state.smol_tok,
+                    &state.device,
+                    &system,
+                    &history,
+                    &req.kv_cache,
+                    req.temperature,
+                    max_new,
+                    2.2,
+                ) {
+                    Ok((mut reply, tokens, tps, vram, kv_label, escalated, margin)) => {
+                        if let Some(prefix) = math_direct_prefix {
+                            if !reply.contains(prefix.split_whitespace().next().unwrap_or("")) {
+                                reply = format!("{prefix}\n{reply}");
+                            }
+                        }
+                        let route_tag = if escalated {
+                            format!("Sparse-Platonic [ESCALATED 360M | margin={margin:.2}]{math_cortex_line}{focus_note}")
+                        } else {
+                            format!("Sparse-Platonic [FAST 135M | margin={margin:.2}]{math_cortex_line}{focus_note}")
+                        };
+                        reply = format!("{reply}\n  ({route_tag})");
+                        let resp = ChatResp {
+                            reply,
+                            tokens,
+                            tok_per_sec: tps,
+                            vram_bytes: vram,
+                            kv_cache: kv_label.into(),
+                            device: state.device.name(),
+                            mode: req.mode,
+                        };
+                        return send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap());
+                    }
+                    Err(e) => {
+                        return send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes());
+                    }
+                }
+            }
+
             let active_model = if req.mode == "smollm2" {
                 &state.smol_model
             } else {
                 &state.smol360_model
             };
             match generate_with_model(active_model, &state.smol_tok, &state.device, &system, &history, &req.kv_cache, req.temperature, max_new) {
-                Ok((mut reply, tokens, tps, vram, kv_label)) => {
-                    if !moe_trace.is_empty() {
-                        reply = format!("{reply}\n  ({moe_trace})");
-                    }
+                Ok((reply, tokens, tps, vram, kv_label)) => {
                     let resp = ChatResp {
                         reply,
                         tokens,

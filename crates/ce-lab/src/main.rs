@@ -10,6 +10,7 @@ mod platos_key;
 mod server;
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -193,6 +194,8 @@ fn main() {
                     web_dir,
                     awake: Mutex::new(awake),
                     plato: Mutex::new(plato),
+                    sparse_total_evals: AtomicUsize::new(0),
+                    sparse_escalated_evals: AtomicUsize::new(0),
                 });
                 run_unified_server(&addr, state, awake_secs)
             }
