@@ -1,6 +1,7 @@
-/target
+target/
 **/*.rs.bk
 *.ceml
 checkpoints/
+data-local/
 crates/ce-wasm/pkg/
 .DS_Store

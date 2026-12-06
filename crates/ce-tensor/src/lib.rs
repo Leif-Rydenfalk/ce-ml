@@ -6,6 +6,7 @@ pub mod device;
 pub mod error;
 pub mod gpu;
 pub mod kv_ops;
+pub mod quant_ops;
 pub mod raw_ops;
 pub mod rng;
 pub mod shape;
@@ -235,5 +236,44 @@ mod tests {
         let dev = Device::gpu().expect("Apple M1 / GPU should be available");
         eprintln!("Running GPU parity test on: {}", dev.name());
         run_backend_parity_and_autograd(&dev);
+    }
+
+    #[test]
+    fn test_pascal_w4_gemv_swiglu_and_add_rmsnorm_gpu_parity() {
+        let cpu = Device::cpu();
+        let gpu = Device::best();
+        let mut rng = Rng::seed_from_u64(777);
+
+        let x_cpu = Tensor::randn([1, 1, 128], 0.0, 1.0, &mut rng, &cpu);
+        let wg_cpu = Tensor::randn([64, 128], 0.0, 0.2, &mut rng, &cpu);
+        let wu_cpu = Tensor::randn([64, 128], 0.0, 0.2, &mut rng, &cpu);
+
+        let w4g_cpu = quant_ops::QuantizedW4Matrix::from_fp32_tensor(&wg_cpu).unwrap();
+        let w4u_cpu = quant_ops::QuantizedW4Matrix::from_fp32_tensor(&wu_cpu).unwrap();
+        let y_cpu = quant_ops::w4_gemv(&x_cpu, &w4g_cpu).unwrap();
+        let sw_cpu = quant_ops::w4_fused_swiglu(&x_cpu, &w4g_cpu, &w4u_cpu).unwrap();
+
+        let x_gpu = x_cpu.to_device(&gpu).unwrap();
+        let w4g_gpu = quant_ops::QuantizedW4Matrix::from_fp32_tensor(&wg_cpu.to_device(&gpu).unwrap()).unwrap();
+        let w4u_gpu = quant_ops::QuantizedW4Matrix::from_fp32_tensor(&wu_cpu.to_device(&gpu).unwrap()).unwrap();
+        let y_gpu = quant_ops::w4_gemv(&x_gpu, &w4g_gpu).unwrap();
+        let sw_gpu = quant_ops::w4_fused_swiglu(&x_gpu, &w4g_gpu, &w4u_gpu).unwrap();
+
+        assert_close(&y_cpu.to_vec().unwrap(), &y_gpu.to_vec().unwrap(), 1e-4, "w4_gemv parity");
+        assert_close(&sw_cpu.to_vec().unwrap(), &sw_gpu.to_vec().unwrap(), 1e-4, "w4_swiglu parity");
+
+        // Fused Add + RMSNorm parity
+        let r_cpu = Tensor::randn([1, 1, 128], 0.0, 1.0, &mut rng, &cpu);
+        let nw_cpu = Tensor::randn([128], 1.0, 0.2, &mut rng, &cpu);
+        let (s_cpu, n_cpu) = quant_ops::add_rmsnorm_fused(&x_cpu, &r_cpu, &nw_cpu, 1e-5).unwrap();
+        let (s_gpu, n_gpu) = quant_ops::add_rmsnorm_fused(
+            &x_gpu,
+            &r_cpu.to_device(&gpu).unwrap(),
+            &nw_cpu.to_device(&gpu).unwrap(),
+            1e-5,
+        )
+        .unwrap();
+        assert_close(&s_cpu.to_vec().unwrap(), &s_gpu.to_vec().unwrap(), 1e-4, "add_rmsnorm sum");
+        assert_close(&n_cpu.to_vec().unwrap(), &n_gpu.to_vec().unwrap(), 1e-4, "add_rmsnorm norm");
     }
 }

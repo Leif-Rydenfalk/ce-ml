@@ -1,0 +1,15 @@
+[package]
+name = "ce-brain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Human-brain-inspired Cortical Looped Multi-Transformer system: 3 heterogeneous specialist cortices (Visual Looped TRM, Math RoPE-GQA Looped, Lean 4 MoE) orchestrated in raw latent space by a Looped Prefrontal Transformer with Test-Time Training (TTT)"
+
+[dependencies]
+ce-tensor.workspace = true
+ce-nn.workspace = true
+ce-train.workspace = true
+ce-infer.workspace = true
+ce-reason.workspace = true
+serde.workspace = true
+serde_json.workspace = true

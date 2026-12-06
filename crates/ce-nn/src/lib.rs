@@ -9,6 +9,7 @@ pub mod mla;
 pub mod module;
 pub mod transformer;
 pub mod var_map;
+pub mod yoco_mla;
 
 pub use attention::{KvCache, LayerKvCache, MultiHeadAttention, RotaryEmbedding};
 pub use ffn::{Ffn, FfnKind, MixtureOfExperts, Mlp, SwiGLU};
@@ -24,6 +25,9 @@ pub use module::{
 };
 pub use transformer::{TransformerBlock, TransformerConfig, TransformerLM};
 pub use var_map::{Init, VarBuilder, VarMap};
+pub use yoco_mla::{
+    PascalYocoMlaLM, W4LocalSelfBlock, W4SwiGLU, W4YocoMlaCrossBlock, YocoMlaCache,
+};
 
 #[cfg(test)]
 mod tests {

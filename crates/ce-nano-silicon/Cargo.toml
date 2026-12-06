@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "ce-nano-silicon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# ce-ml crates (for Apple M1 CPU & debian GTX 1060 Vulkan GPU benchmarks!)
+ce-tensor = { path = "../ce-tensor" }
+ce-nn = { path = "../ce-nn" }
+ce-train = { path = "../ce-train" }
+
+# ce-silicon core transistor & compiler crates (zero external deps!)
+silicon-core = { path = "../../../ce-silicon/crates/silicon-core" }
+silicon-std = { path = "../../../ce-silicon/crates/silicon-std" }
+silicon-compiler = { path = "../../../ce-silicon/crates/silicon-compiler" }
+ce-silicon-rt = { path = "../../../ce-silicon/crates/ce-silicon-rt" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

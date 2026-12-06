@@ -1,6 +1,7 @@
 pub mod kernels;
 pub mod kv_kernels;
 pub mod ops;
+pub mod pascal_kernels;
 pub mod pool;
 
 use std::collections::HashMap;

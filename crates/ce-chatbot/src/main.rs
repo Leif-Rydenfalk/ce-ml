@@ -1,5 +1,4 @@
-mod corpus;
-mod server;
+use ce_chatbot::{corpus, eval_suite, server};
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -10,12 +9,13 @@ use ce_infer::{
     DEFAULT_SPECIAL_TOKENS,
 };
 use ce_nn::{
-    DeepSeekMlaLM, KvCacheKind, MlaCacheKind, MlaConfig, TransformerConfig, TransformerLM, VarMap,
+    DeepSeekMlaLM, KvCacheKind, MlaCacheKind, MlaConfig, PascalYocoMlaLM, TransformerConfig,
+    TransformerLM, VarMap,
 };
 use ce_tensor::{no_grad, Device, Result};
 use ce_train::{
-    AdamW, AdamWConfig, Callback, ChatSftDataset, ConsoleLogger, CosineSchedule, Dataset,
-    Optimizer, StepMetrics, TrainConfig, Trainer,
+    AdamW, AdamWConfig, Callback, ChatSftDataset, ConsoleLogger, CosineSchedule, Dataset, Muon,
+    MuonConfig, Optimizer, StepMetrics, TrainConfig, Trainer,
 };
 use serde::{Deserialize, Serialize};
 
@@ -651,6 +651,300 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     server::run_server(&addr, state)
 }
 
+fn cmd_eval_suite(args: &[String]) -> Result<()> {
+    let device = parse_device(args)?;
+    let steps = parse_usize_arg(args, "--steps", 400);
+    let batch_size = parse_usize_arg(args, "--batch", 16);
+    let d_model = parse_usize_arg(args, "--d-model", 128);
+    let n_layers = parse_usize_arg(args, "--layers", 4);
+    let vocab_target = parse_usize_arg(args, "--vocab", 640);
+    let eval_points = parse_usize_arg(args, "--eval-points", 4);
+    let out_dir = PathBuf::from(parse_str_arg(args, "--out", "checkpoints"));
+
+    let data_arg = parse_str_arg(args, "--data", "");
+    let data_paths: Vec<PathBuf> = if data_arg.is_empty() {
+        Vec::new()
+    } else {
+        data_arg
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    };
+
+    let cfg = eval_suite::EvalSuiteConfig {
+        data_paths,
+        steps,
+        batch_size,
+        d_model,
+        n_layers,
+        vocab_target,
+        eval_points,
+        out_dir: Some(out_dir.clone()),
+        verbose: true,
+    };
+
+    let report = eval_suite::run_eval_suite(&device, &cfg)?;
+    println!("Saved eval report -> {}/eval_report.json", out_dir.display());
+    if !report.gates_passed {
+        return Err(ce_tensor::TensorError::InvalidArg(
+            "automated evaluation quality gates failed".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_pascal_bench(args: &[String]) -> Result<()> {
+    let device = parse_device(args)?;
+    let d_model = parse_usize_arg(args, "--d-model", 512);
+    let n_layers = parse_usize_arg(args, "--layers", 8);
+    let n_heads = parse_usize_arg(args, "--heads", 8);
+    let decode_steps = parse_usize_arg(args, "--decode", 64);
+    let ctx_len = parse_usize_arg(args, "--ctx", 1024);
+
+    println!("==========================================================================================");
+    println!("  NVIDIA GP106 (Pascal) Hardware-Matched Architecture & Optimizer Benchmark");
+    println!("  Device: {} | d_model={d_model}, layers={n_layers}, heads={n_heads}, ctx={ctx_len}", device.name());
+    println!("==========================================================================================");
+
+    let cap = ctx_len + decode_steps + 32;
+    let prompt: Vec<u32> = (0..ctx_len).map(|i| (i % 500) as u32).collect();
+
+    // 1. Baseline FP32 TransformerLM (MHA 8:8)
+    let vm_fp32_mha = VarMap::with_seed(device.clone(), 10);
+    let mut cfg_mha = TransformerConfig::tiny_chat(512);
+    cfg_mha.d_model = d_model;
+    cfg_mha.n_layers = n_layers;
+    cfg_mha.n_heads = n_heads;
+    cfg_mha.n_kv_heads = n_heads;
+    cfg_mha.d_ff = d_model * 3;
+    cfg_mha.max_seq_len = cap;
+    let mha = TransformerLM::new(cfg_mha, vm_fp32_mha.builder())?;
+    let mha_weight_bytes = vm_fp32_mha.num_params() * 4;
+
+    // 2. FP32 TransformerLM (GQA 8:2 + PreallocFlash)
+    let vm_fp32_gqa = VarMap::with_seed(device.clone(), 11);
+    let mut cfg_gqa = TransformerConfig::tiny_chat(512);
+    cfg_gqa.d_model = d_model;
+    cfg_gqa.n_layers = n_layers;
+    cfg_gqa.n_heads = n_heads;
+    cfg_gqa.n_kv_heads = (n_heads / 4).max(1);
+    cfg_gqa.d_ff = d_model * 3;
+    cfg_gqa.max_seq_len = cap;
+    let gqa = TransformerLM::new(cfg_gqa, vm_fp32_gqa.builder())?;
+    let gqa_weight_bytes = vm_fp32_gqa.num_params() * 4;
+
+    // 3. Pascal GP106-Matched: YOCO + DeepSeek-MLA (INT8) + W4A32 Quantized Weights + Fused SwiGLU + Fused Add+RmsNorm!
+    let vm_yoco = VarMap::with_seed(device.clone(), 12);
+    let head_dim = d_model / n_heads;
+    let cfg_yoco = MlaConfig {
+        vocab_size: 512,
+        d_model,
+        n_layers,
+        n_heads,
+        d_nope: (head_dim * 3 / 4).max(16),
+        d_rope: (head_dim / 2).max(16),
+        d_v: head_dim,
+        d_c: ((d_model * 3 / 16) / 32 * 32).max(64),
+        d_q_lora: None,
+        d_ff: d_model * 3,
+        ffn_kind: ce_nn::FfnKind::SwiGLU,
+        max_seq_len: cap,
+        rope_theta: 10_000.0,
+        norm_eps: 1e-5,
+        tie_embeddings: false,
+    };
+    let yoco = PascalYocoMlaLM::new(cfg_yoco, 64, vm_yoco.builder())?;
+    let (yoco_w4_bytes, yoco_fp32_bytes) = yoco.weight_vram_bytes();
+
+    println!(
+        "\n  {:<36} | {:>9} | {:>10} | {:>9} | {:>9} | {:>9}",
+        "Architecture", "Weights", "KV @1024", "KV Comp.", "ms / tok", "tok / sec"
+    );
+    println!(
+        "  {:-<36}-+-{:-<9}-+-{:-<10}-+-{:-<9}-+-{:-<9}-+-{:-<9}",
+        "", "", "", "", "", ""
+    );
+
+    let mut base_kv = 1usize;
+
+    // Bench MHA FP32 + Concat
+    no_grad(|| -> Result<()> {
+        let mut cache = mha.new_smart_cache(KvCacheKind::Concat, 1, &device);
+        for chunk in prompt.chunks(256) {
+            let _ = mha.forward_with_smart_cache(chunk, 1, chunk.len(), &mut cache)?;
+        }
+        for w in 0..3 {
+            let _ = mha.forward_with_smart_cache(&[w], 1, 1, &mut cache)?;
+        }
+        device.sync();
+        let t0 = Instant::now();
+        for s in 0..decode_steps {
+            let _ = mha.forward_with_smart_cache(&[((s + 5) % 500) as u32], 1, 1, &mut cache)?;
+        }
+        device.sync();
+        let dt = t0.elapsed().as_secs_f64();
+        base_kv = cache.active_vram_bytes().max(1);
+        println!(
+            "  {:<36} | {:>6.1} MB | {:>7.1} KB | {:>7.1}x  | {:>6.2} ms | {:>7.1} t/s",
+            "1. FP32 MHA (8:8) + Concat",
+            mha_weight_bytes as f64 / (1024.0 * 1024.0),
+            base_kv as f64 / 1024.0,
+            1.0,
+            dt * 1000.0 / decode_steps as f64,
+            decode_steps as f64 / dt
+        );
+        Ok(())
+    })?;
+
+    // Bench GQA FP32 + INT8 KV
+    no_grad(|| -> Result<()> {
+        let mut cache = gqa.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: cap }, 1, &device);
+        for chunk in prompt.chunks(256) {
+            let _ = gqa.forward_with_smart_cache(chunk, 1, chunk.len(), &mut cache)?;
+        }
+        for w in 0..3 {
+            let _ = gqa.forward_with_smart_cache(&[w], 1, 1, &mut cache)?;
+        }
+        device.sync();
+        let t0 = Instant::now();
+        for s in 0..decode_steps {
+            let _ = gqa.forward_with_smart_cache(&[((s + 5) % 500) as u32], 1, 1, &mut cache)?;
+        }
+        device.sync();
+        let dt = t0.elapsed().as_secs_f64();
+        let kv = cache.active_vram_bytes().max(1);
+        println!(
+            "  {:<36} | {:>6.1} MB | {:>7.1} KB | {:>7.1}x  | {:>6.2} ms | {:>7.1} t/s",
+            "2. FP32 GQA (8:2) + INT8 FlashDecode",
+            gqa_weight_bytes as f64 / (1024.0 * 1024.0),
+            kv as f64 / 1024.0,
+            base_kv as f64 / kv as f64,
+            dt * 1000.0 / decode_steps as f64,
+            decode_steps as f64 / dt
+        );
+        Ok(())
+    })?;
+
+    // Bench Pascal GP106 W4A32 + YOCO + DeepSeek MLA (FP32 & INT8!)
+    for (label, mla_kind) in [
+        ("3. Pascal W4A32 + YOCO + MLA (FP32)", MlaCacheKind::Fp32 { capacity: cap }),
+        ("4. Pascal W4A32 + YOCO + MLA (INT8)", MlaCacheKind::Int8 { capacity: cap }),
+    ] {
+        no_grad(|| -> Result<()> {
+            let mut cache = yoco.new_cache(mla_kind, &device);
+            // Populate cache to ctx_len via fast decode loop (testing real decode path)
+            for &tok in &prompt {
+                let _ = yoco.decode_token(tok, &mut cache)?;
+            }
+            for w in 0..3 {
+                let _ = yoco.decode_token(w, &mut cache)?;
+            }
+            device.sync();
+            let t0 = Instant::now();
+            for s in 0..decode_steps {
+                let _ = yoco.decode_token(((s + 5) % 500) as u32, &mut cache)?;
+            }
+            device.sync();
+            let dt = t0.elapsed().as_secs_f64();
+            let kv = cache.active_vram_bytes().max(1);
+            println!(
+                "  {:<36} | {:>6.1} MB | {:>7.1} KB | {:>7.1}x  | {:>6.2} ms | {:>7.1} t/s",
+                label,
+                yoco_w4_bytes as f64 / (1024.0 * 1024.0),
+                kv as f64 / 1024.0,
+                base_kv as f64 / kv as f64,
+                dt * 1000.0 / decode_steps as f64,
+                decode_steps as f64 / dt
+            );
+            Ok(())
+        })?;
+    }
+    println!(
+        "\n  W4A32 Weight Compression: {:.2} MB -> {:.2} MB ({:.1}x smaller weights for 6 GB VRAM!)",
+        yoco_fp32_bytes as f64 / (1024.0 * 1024.0),
+        yoco_w4_bytes as f64 / (1024.0 * 1024.0),
+        yoco_fp32_bytes as f64 / yoco_w4_bytes as f64
+    );
+
+    // ── Part 2: 2025-2026 Experimental Optimizer Shootout: AdamW vs Muon (Newton-Schulz) ──
+    println!("\n==========================================================================================");
+    println!("  Experimental Optimizer Shootout (100 steps on {}): AdamW vs Muon", device.name());
+    println!("==========================================================================================");
+    let convs = corpus::build_conversations();
+    let tok_text = corpus::tokenizer_training_text(&convs);
+    let tokenizer = BpeTokenizer::train(&tok_text, 512, DEFAULT_SPECIAL_TOKENS);
+    let enc: Vec<_> = convs
+        .iter()
+        .map(|c| ChatTemplate::encode_sft(c, &tokenizer))
+        .collect();
+    let ds = ChatSftDataset::from_masked_sequences(enc, tokenizer.pad_id(), 160);
+    let mut t_cfg = TransformerConfig::tiny_chat(tokenizer.vocab_size());
+    t_cfg.d_model = 128;
+    t_cfg.n_layers = 4;
+    t_cfg.n_heads = 4;
+    t_cfg.n_kv_heads = 2;
+    t_cfg.d_ff = 384;
+
+    // Run AdamW
+    {
+        let vm = VarMap::with_seed(device.clone(), 42);
+        let model = TransformerLM::new(t_cfg.clone(), vm.builder())?;
+        let opt = AdamW::new(vm.params(), AdamWConfig::default());
+        let sched = CosineSchedule::new(3e-3, 1e-4, 10, 100);
+        let mut trainer = Trainer::new(
+            &vm,
+            opt,
+            sched,
+            TrainConfig {
+                steps: 100,
+                batch_size: 16,
+                pad_id: tokenizer.pad_id(),
+                log_every: 0,
+                ..Default::default()
+            },
+        );
+        let sum = trainer.fit(&ds, |b| {
+            model.loss(&b.input_ids, &b.target_ids, b.batch_size, b.seq_len, b.ignore_index)
+        })?;
+        println!(
+            "  AdamW (baseline)            | loss {:.4} -> {:.4} (best {:.4}) | {:.2}s | {:.0} tok/s",
+            sum.initial_loss, sum.final_loss, sum.best_loss, sum.elapsed_secs, sum.avg_tokens_per_sec
+        );
+    }
+
+    // Run Muon (Newton-Schulz Orthogonalized Momentum)
+    {
+        let vm = VarMap::with_seed(device.clone(), 42);
+        let model = TransformerLM::new(t_cfg, vm.builder())?;
+        let opt = Muon::new(vm.named_params(), MuonConfig::default());
+        let n_muon = opt.num_muon_tensors();
+        let sched = CosineSchedule::new(3e-3, 1e-4, 10, 100);
+        let mut trainer = Trainer::new(
+            &vm,
+            opt,
+            sched,
+            TrainConfig {
+                steps: 100,
+                batch_size: 16,
+                pad_id: tokenizer.pad_id(),
+                log_every: 0,
+                ..Default::default()
+            },
+        );
+        let sum = trainer.fit(&ds, |b| {
+            model.loss(&b.input_ids, &b.target_ids, b.batch_size, b.seq_len, b.ignore_index)
+        })?;
+        println!(
+            "  Muon (NS-5, {:2} 2D matrices) | loss {:.4} -> {:.4} (best {:.4}) | {:.2}s | {:.0} tok/s",
+            n_muon, sum.initial_loss, sum.final_loss, sum.best_loss, sum.elapsed_secs, sum.avg_tokens_per_sec
+        );
+    }
+
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("demo");
@@ -658,19 +952,23 @@ fn main() {
 
     let res = match cmd {
         "train" | "demo" => cmd_train(rest),
+        "eval-suite" => cmd_eval_suite(rest),
         "eval" => cmd_eval(rest),
         "chat" => cmd_chat(rest),
         "serve" => cmd_serve(rest),
         "bench" => cmd_bench(rest),
         "kv-bench" => cmd_kv_bench(rest),
+        "pascal-bench" => cmd_pascal_bench(rest),
         _ => {
-            eprintln!("Usage: ce-chatbot <train|eval|chat|serve|bench|kv-bench|demo> [options]");
-            eprintln!("  train    [--device gpu|cpu] [--steps 350] [--batch 16] [--d-model 128] [--layers 4] [--out checkpoints]");
-            eprintln!("  eval     [--device gpu|cpu] [--ckpt checkpoints]");
-            eprintln!("  chat     [--device gpu|cpu] [--ckpt checkpoints] [--temp 0.3]");
-            eprintln!("  serve    [--device gpu|cpu] [--ckpt checkpoints] [--addr 127.0.0.1:8787]");
-            eprintln!("  bench    [--steps 15] [--batch 16] [--seq 128] [--d-model 256] [--layers 4]");
-            eprintln!("  kv-bench [--device gpu|cpu] [--d-model 256] [--layers 4] [--heads 8] [--decode 64]");
+            eprintln!("Usage: ce-chatbot <train|eval-suite|eval|chat|serve|bench|kv-bench|pascal-bench|demo> [options]");
+            eprintln!("  train        [--device gpu|cpu] [--steps 350] [--batch 16] [--d-model 128] [--layers 4] [--out checkpoints]");
+            eprintln!("  eval-suite   [--device gpu|cpu] [--data file1,file2] [--steps 400] [--out checkpoints]");
+            eprintln!("  eval         [--device gpu|cpu] [--ckpt checkpoints]");
+            eprintln!("  chat         [--device gpu|cpu] [--ckpt checkpoints] [--temp 0.3]");
+            eprintln!("  serve        [--device gpu|cpu] [--ckpt checkpoints] [--addr 127.0.0.1:8787]");
+            eprintln!("  bench        [--steps 15] [--batch 16] [--seq 128] [--d-model 256] [--layers 4]");
+            eprintln!("  kv-bench     [--device gpu|cpu] [--d-model 256] [--layers 4] [--heads 8] [--decode 64]");
+            eprintln!("  pascal-bench [--device gpu|cpu] [--d-model 512] [--layers 8] [--heads 8] [--ctx 1024]");
             Ok(())
         }
     };

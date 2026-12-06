@@ -95,6 +95,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ce-brain"
+version = "0.1.0"
+dependencies = [
+ "ce-infer",
+ "ce-nn",
+ "ce-reason",
+ "ce-tensor",
+ "ce-train",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ce-chatbot"
 version = "0.1.0"
 dependencies = [
@@ -118,6 +131,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ce-llm-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ce-nn"
 version = "0.1.0"
 dependencies = [
@@ -125,6 +146,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "ce-reason"
+version = "0.1.0"
+dependencies = [
+ "ce-infer",
+ "ce-nn",
+ "ce-tensor",
+ "ce-train",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

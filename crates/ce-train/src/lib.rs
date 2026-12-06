@@ -3,6 +3,7 @@
 
 pub mod data;
 pub mod grad;
+pub mod muon;
 pub mod optimizer;
 pub mod schedule;
 pub mod trainer;
@@ -12,6 +13,7 @@ pub use data::{
     IGNORE_INDEX,
 };
 pub use grad::{clip_grad_norm, clip_grad_norm_async, grad_norm, grad_norm_async, scale_grads};
+pub use muon::{Muon, MuonConfig};
 pub use optimizer::{AdamW, AdamWConfig, Optimizer, Sgd, SgdConfig};
 pub use schedule::{ConstantSchedule, CosineSchedule, LrSchedule};
 pub use trainer::{Callback, ConsoleLogger, StepMetrics, TrainConfig, TrainSummary, Trainer};

@@ -7,6 +7,9 @@ members = [
     "crates/ce-infer",
     "crates/ce-chatbot",
     "crates/ce-wasm",
+    "crates/ce-llm-cli",
+    "crates/ce-reason",
+    "crates/ce-brain",
 ]
 
 [workspace.package]
@@ -21,6 +24,7 @@ ce-tensor = { path = "crates/ce-tensor" }
 ce-nn = { path = "crates/ce-nn" }
 ce-train = { path = "crates/ce-train" }
 ce-infer = { path = "crates/ce-infer" }
+ce-reason = { path = "crates/ce-reason" }
 
 wgpu = "31.0"
 pollster = "1.0"
