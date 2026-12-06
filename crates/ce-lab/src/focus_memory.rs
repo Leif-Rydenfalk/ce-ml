@@ -404,3 +404,216 @@ pub fn run_movable_focus_bench(
     println!("==========================================================================================================\n");
     Ok(())
 }
+
+/// **Real Scaling Stress Test (`ce-lab scale-bench`)**:
+/// 1. **Context Scaling (`2K -> 8K -> 32K -> 64K -> 128K` tokens)** + **Multi-Needle Focus Saccades**
+///    (3 distinct facts hidden at 15% / 50% / 85% inside a 64,000-token document; agent moves focus 3x!).
+/// 2. **Model Parameter Scaling (`SmolLM2-135M` vs `SmolLM2-360M`)**: `pp512`, `tg128`, KV VRAM on GTX 1060.
+pub fn run_scaling_stress_bench(
+    m135: &TransformerLM,
+    m360: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    device: &Device,
+) -> Result<()> {
+    let filler = "The quiet river flowed past green meadows where small birds sang each morning. \
+                  Clouds drifted slowly above the wooden bridge near the old stone mill. \
+                  Travelers walked along the dirt path carrying baskets of fruit toward the valley town. ";
+    let needle = "IMPORTANT FACT: The secret vault passkey is 7391. ";
+    let question = "What is the secret vault passkey? Reply with only the 4-digit number.";
+    let vocab = m135.config.vocab_size;
+    let bytes_per_tok_fp32_kv = 30 * 3 * 2 * 64 * 4usize; // SmolLM2-135M full FP32 KV
+
+    println!("\n===============================================================================================================");
+    println!("  SCALING TEST #1: CONTEXT SCALING 2K -> 128K TOKENS (3-Tier Movable Focus on SmolLM2-135M, {})", device.name());
+    println!("===============================================================================================================");
+    println!(
+        "{:<28} | {:>10} | {:>9} | {:>11} | {:>9} | {:>9} | {:>12}",
+        "Scale Tier", "Ctx Tokens", "Index ms", "Active VRAM", "Compress", "Query ms", "Recall (3x)"
+    );
+    println!("{}", "-".repeat(109));
+
+    for &(label, n_chunks) in &[
+        ("2K Context", 44usize),
+        ("8K Context", 175usize),
+        ("32K Context", 680usize),
+        ("64K Context", 1360usize),
+        ("128K Context", 2720usize),
+    ] {
+        let depths = [0.15f32, 0.50, 0.85];
+        let mut ok_cnt = 0usize;
+        let mut total_toks = 0usize;
+        let mut idx_ms_sum = 0.0f64;
+        let mut q_ms_sum = 0.0f64;
+        let mut active_bytes = 0usize;
+
+        // Pre-encode one filler chunk once so 128K doc assembly is instant!
+        let filler_ids = tok.encode(filler);
+        let needle_ids = tok.encode(needle);
+
+        for &frac in &depths {
+            let insert_at = ((n_chunks as f32 * frac).round() as usize).min(n_chunks);
+            let mut doc_ids = Vec::with_capacity(n_chunks * filler_ids.len() + needle_ids.len());
+            for i in 0..=n_chunks {
+                if i == insert_at {
+                    doc_ids.extend_from_slice(&needle_ids);
+                }
+                if i < n_chunks {
+                    doc_ids.extend_from_slice(&filler_ids);
+                }
+            }
+            total_toks = doc_ids.len();
+
+            let t_idx = Instant::now();
+            let mut focus = AgentFocusOrchestrator::new(64, 2);
+            focus.ingest_document(tok, &doc_ids);
+            idx_ms_sum += t_idx.elapsed().as_secs_f64() * 1000.0;
+
+            let t_q = Instant::now();
+            let (_pages, foveal_ids) = focus.move_focus(tok, question);
+            let foveal_text = tok.decode(&foveal_ids);
+            let user_msg = format!(
+                "Read this focused excerpt carefully and answer the question.\n\n{foveal_text}\n\n{question}"
+            );
+            let prompt = tok.format_chatml(
+                "You answer questions accurately using facts from the user's text.",
+                &[("user".to_string(), user_msg)],
+            );
+            let prompt_ids = tok.encode(&prompt);
+
+            let (ok, kv_bytes) = no_grad(|| -> Result<(bool, usize)> {
+                let cap = (prompt_ids.len() + 24).max(128).min(m135.config.max_seq_len);
+                let mut cache = m135.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: cap }, 1, device);
+                let out = m135.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache)?;
+                let lv = out.to_vec()?;
+                let last_row = &lv[(prompt_ids.len() - 1) * vocab..prompt_ids.len() * vocab];
+                let mut next = argmax(last_row);
+                let mut generated = Vec::new();
+                for _ in 0..10 {
+                    if next == tok.im_end_id || next == tok.eos_id {
+                        break;
+                    }
+                    generated.push(next);
+                    let step = m135.forward_with_smart_cache(&[next], 1, 1, &mut cache)?.to_vec()?;
+                    next = argmax(&step[..vocab]);
+                }
+                let ans = tok.decode(&generated);
+                Ok((ans.contains("7391"), cache.active_vram_bytes() + focus.peripheral_index_bytes()))
+            })?;
+            q_ms_sum += t_q.elapsed().as_secs_f64() * 1000.0;
+            active_bytes = kv_bytes;
+            if ok {
+                ok_cnt += 1;
+            }
+        }
+        let full_fp32_bytes = total_toks * bytes_per_tok_fp32_kv;
+        let ratio = full_fp32_bytes as f64 / active_bytes.max(1) as f64;
+        println!(
+            "{:<28} | {:>7} tok | {:>6.0} ms | {:>8.1} KB | {:>7.1}x | {:>6.0} ms | {:>6}/3 ({:.0}%)",
+            label,
+            total_toks,
+            idx_ms_sum / 3.0,
+            active_bytes as f64 / 1024.0,
+            ratio,
+            q_ms_sum / 3.0,
+            ok_cnt,
+            100.0 * ok_cnt as f64 / 3.0
+        );
+    }
+
+    // Multi-Needle Saccade Test inside ONE 64K-token document: 3 distinct facts, 3 focus moves!
+    println!("\n--- Multi-Needle Movable Focus Saccade Test (3 Distinct Facts Inside ONE ~60K-Token Document) ---");
+    let filler_ids = tok.encode(filler);
+    let needles = [
+        ("FACT ALPHA: The observatory telescope code is 4912. ", "What is the observatory telescope code? Reply with only the 4-digit number.", "4912"),
+        ("FACT BETA: The submarine sonar frequency is 8265. ", "What is the submarine sonar frequency? Reply with only the 4-digit number.", "8265"),
+        ("FACT GAMMA: The mountain beacon channel is 3047. ", "What is the mountain beacon channel? Reply with only the 4-digit number.", "3047"),
+    ];
+    let n_chunks = 1360usize;
+    let positions = [200usize, 680usize, 1180usize];
+    let mut doc_ids = Vec::with_capacity(n_chunks * filler_ids.len() + 64);
+    for i in 0..n_chunks {
+        for (ni, &pos) in positions.iter().enumerate() {
+            if i == pos {
+                doc_ids.extend_from_slice(&tok.encode(needles[ni].0));
+            }
+        }
+        doc_ids.extend_from_slice(&filler_ids);
+    }
+    let mut focus = AgentFocusOrchestrator::new(64, 2);
+    focus.ingest_document(tok, &doc_ids);
+    let mut multi_hits = 0usize;
+    for (ni, &(_, q, expected)) in needles.iter().enumerate() {
+        let t0 = Instant::now();
+        let (pages, foveal_ids) = focus.move_focus(tok, q);
+        let foveal_text = tok.decode(&foveal_ids);
+        let prompt = tok.format_chatml(
+            "You answer questions accurately using facts from the user's text.",
+            &[("user".to_string(), format!("Read carefully:\n\n{foveal_text}\n\n{q}"))],
+        );
+        let prompt_ids = tok.encode(&prompt);
+        let ans = no_grad(|| -> Result<String> {
+            let cap = (prompt_ids.len() + 24).max(128).min(m135.config.max_seq_len);
+            let mut cache = m135.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: cap }, 1, device);
+            let out = m135.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache)?;
+            let lv = out.to_vec()?;
+            let last_row = &lv[(prompt_ids.len() - 1) * vocab..prompt_ids.len() * vocab];
+            let mut next = argmax(last_row);
+            let mut generated = Vec::new();
+            for _ in 0..10 {
+                if next == tok.im_end_id || next == tok.eos_id { break; }
+                generated.push(next);
+                let step = m135.forward_with_smart_cache(&[next], 1, 1, &mut cache)?.to_vec()?;
+                next = argmax(&step[..vocab]);
+            }
+            Ok(tok.decode(&generated))
+        })?;
+        let hit = ans.contains(expected);
+        if hit { multi_hits += 1; }
+        println!(
+            "  Saccade #{}: moved focus -> pages {:?} | Expected '{}' | Got '{}' | {} ({:.0} ms)",
+            ni + 1, pages, expected, ans.trim(), if hit { "PASS" } else { "MISS" }, t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    println!(
+        "  Multi-Needle 60K Result: {multi_hits}/3 ({:.0}%) | Focus moves={} | Doc={} tokens | Index={:.1} KB",
+        100.0 * multi_hits as f64 / 3.0, focus.focus_moves, doc_ids.len(), focus.peripheral_index_bytes() as f64 / 1024.0
+    );
+
+    // SCALING TEST #2: Model Size Scaling (SmolLM2-135M vs SmolLM2-360M) on GTX 1060
+    println!("\n===============================================================================================================");
+    println!("  SCALING TEST #2: MODEL SIZE SCALING 135M -> 360M (Pure-Rust WGSL Vulkan on {})", device.name());
+    println!("===============================================================================================================");
+    let prompt: Vec<u32> = (0..512).map(|i| ((i * 37 + 11) % 40000) as u32).collect();
+    for (mlabel, m) in [("SmolLM2-135M (134.5M, d=576, L=30)", m135), ("SmolLM2-360M (361.8M, d=960, L=32)", m360)] {
+        for (klabel, kind) in [
+            ("PreallocFlash FP32", KvCacheKind::PreallocFlash { capacity: 1024 }),
+            ("QuantizedInt8 (4x)", KvCacheKind::QuantizedInt8 { capacity: 1024 }),
+        ] {
+            no_grad(|| -> Result<()> {
+                let mut wc = m.new_smart_cache(kind, 1, device);
+                let _ = m.forward_with_smart_cache(&prompt[..16], 1, 16, &mut wc)?;
+                device.sync();
+
+                let mut cache = m.new_smart_cache(kind, 1, device);
+                let t_pp = Instant::now();
+                let _ = m.forward_with_smart_cache(&prompt, 1, 512, &mut cache)?;
+                device.sync();
+                let pp512 = 512.0 / t_pp.elapsed().as_secs_f64();
+
+                let t_tg = Instant::now();
+                for s in 0..64 {
+                    let _ = m.forward_with_smart_cache(&[((s * 13 + 5) % 40000) as u32], 1, 1, &mut cache)?;
+                }
+                device.sync();
+                let tg64 = 64.0 / t_tg.elapsed().as_secs_f64();
+                println!(
+                    "  {:<36} | {:<18} | pp512={:6.1} t/s | tg64={:5.1} t/s | KV={:7.1} KB",
+                    mlabel, klabel, pp512, tg64, cache.active_vram_bytes() as f64 / 1024.0
+                );
+                Ok(())
+            })?;
+        }
+    }
+    println!("===============================================================================================================\n");
+    Ok(())
+}

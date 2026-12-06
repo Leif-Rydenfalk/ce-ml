@@ -586,16 +586,22 @@ impl AlgebraBrain {
     }
 
     /// Forward pass returning `(token_logits [B, T, ALG_VOCAB], hidden [B, T, d_model], exit_logits_per_loop)`.
+    /// Evaluates the Adaptive Focus Exit Gate on the **mean of prompt hidden states** (causal-safe summary,
+    /// avoiding position-0 blind spot!) so easy English prompts exit in ~1 loop vs hard algebra/logic in 3-4 loops!
     pub fn forward_seq(&self, ids: &[u32], batch: usize, seq_len: usize) -> Result<(Tensor, Tensor, Vec<Tensor>)> {
         let x0 = self
             .tok_emb
             .forward_ids(ids, Shape::new(vec![batch, seq_len]))?;
         let mut h = x0.clone();
         let mut exit_logits = Vec::with_capacity(self.n_loops);
+        let summary_len = seq_len.min(24);
         for _ in 0..self.n_loops {
             let h1 = self.block_a.forward(h.add(&x0)?)?;
             h = self.block_b.forward(h1)?;
-            let summary = self.norm.forward(h.slice(1, 0, 1)?)?.reshape(&[batch as isize, self.d_model as isize])?;
+            let summary = self
+                .norm
+                .forward(h.slice(1, 0, summary_len)?)?
+                .mean_axis(1, false)?;
             exit_logits.push(self.exit_gate.forward(summary)?);
         }
         let h_norm = self.norm.forward(h)?;
@@ -617,12 +623,13 @@ impl AlgebraBrain {
             let mut h = x0.clone();
             let mut loops_used = self.n_loops;
             let mut sep_latent = vec![0.0f32; self.d_model];
+            let summary_len = seq.len().min(24);
             for l in 0..self.n_loops {
                 let h1 = self.block_a.forward(h.add(&x0)?)?;
                 h = self.block_b.forward(h1)?;
                 let h_n = self.norm.forward(h.clone())?;
-                let cls_l = h_n.slice(1, 0, 1)?.reshape(&[1, self.d_model as isize])?;
-                let gate_val = self.exit_gate.forward(cls_l)?.to_scalar()?;
+                let summary = h_n.slice(1, 0, summary_len)?.mean_axis(1, false)?;
+                let gate_val = self.exit_gate.forward(summary)?.to_scalar()?;
                 let p_exit = 1.0 / (1.0 + (-gate_val).exp());
                 if l + 1 == self.n_loops || p_exit >= 0.65 {
                     loops_used = l + 1;

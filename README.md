@@ -148,11 +148,16 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 | `llama.cpp` (`llama-bench` CUDA) | F16 / F16 (`-fa 1`) | `8,034.0` | `198.1` | — |
 | `llama.cpp` (`llama-bench` CUDA) | F16 / `Q8_0` (`-fa 1`) | `8,537.1` | `182.1` | — |
 
-#### C. Gauntlet #3 — External EleutherAI `lm-evaluation-harness` (`lm_eval==0.4.13`, `--limit 40`) via `/v1/completions`
-| Pure-Rust `ce-ml` Model (`debian:8787`, INT8 KV) | `arc_easy` (`acc`) | `arc_easy` (`acc_norm`) | `lambada_openai` (`acc`) | `lambada_openai` (`ppl`) |
-|---|---:|---:|---:|---:|
-| **`SmolLM2-135M-Instruct`** | **`47.5%`** | `45.0%` | **`37.5%`** | `37.93` |
-| **`SmolLM2-360M-Instruct`** | `42.5%` | **`47.5%`** | `32.5%` | **`17.29`** |
+#### C. Gauntlet #3 — External EleutherAI `lm-evaluation-harness` (`lm_eval==0.4.13`, `n=100`) Scaling via `/v1/completions`
+| Pure-Rust `ce-ml` Model (`debian:8787`, INT8 KV) | `piqa` (`acc`) | `arc_easy` (`acc` / `norm`) | `lambada_openai` (`acc`) | `lambada_openai` (`ppl`) | Decode (`tg64`) |
+|---|---:|---:|---:|---:|---:|
+| **`SmolLM2-135M-Instruct`** (`134.5M`, `d=576, L=30`) | `62.0%` | `46.0%` / `41.0%` | `35.0%` | `36.78` | `61.7 t/s` (`57.9` INT8) |
+| **`SmolLM2-360M-Instruct`** (`361.8M`, `d=960, L=32`, `2.69×`) | **`66.0%`** | **`48.0%` / `45.0%`** | **`37.0%`** | **`23.24`** | **`52.9 t/s` (`50.0` INT8)** |
+
+#### C2. Context Scaling `2K -> 128K` & 60K Multi-Needle Focus Saccades (`ce-lab scale-bench`, GTX 1060)
+- **60K Multi-Needle Movable Focus Saccade Test** (`59,893` tokens, `120.7 KB` peripheral index, `850×` smaller than full KV): moved focus 3× across 3 distinct secret facts → **`3/3` (`100%`) PASS** (`572–605 ms` per saccade!).
+- **Flat `O(1)` Scaling from `2K` to `120K` tokens**: Index `0 ms -> 17 ms` | Active VRAM `2.73 MB -> 3.30 MB` (**`32.2× -> 1,631.7×`** compression vs full FP32 KV) | Query latency flat **`~570–628 ms`**!
+- **Causal Adaptive Focus Exit Gate (`MathLogicSeqBrain`)**: Normal English `1.67` loops → Easy Math `2.00` loops → Hard Algebra/Logic `4.00` loops (**`95.5%`** unseen formal logic!).
 
 #### D. Honest KV-Cache Quality + Needle-in-a-Haystack Recall (`SmolLM2-135M`, Unseen TinyStories `valid_4mb.txt`)
 | KV Cache Strategy | Unseen PPL | Delta PPL | tok/s | KV VRAM | Needle Recall (`ctx=300`, E/M/L) |

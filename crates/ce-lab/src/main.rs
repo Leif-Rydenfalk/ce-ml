@@ -96,6 +96,14 @@ fn main() {
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 focus_memory::run_movable_focus_bench(&model, &tok, &device)
             }
+            "scale-bench" => {
+                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", "/home/asdfghj/data/models/SmolLM2-360M-Instruct"));
+                let t2_dir = PathBuf::from(arg_str(rest, "--t2-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let (_, m135, _) = load_hf_llama_model(&t2_dir, 1024, &device)?;
+                let (_, m360, _) = load_hf_llama_model(&t1_dir, 1024, &device)?;
+                let tok = HfBpeTokenizer::load(&t2_dir.join("tokenizer.json"))?;
+                focus_memory::run_scaling_stress_bench(&m135, &m360, &tok, &device)
+            }
             "math-rl" => {
                 let sft = arg_usize(rest, "--sft-steps", 650);
                 let rl = arg_usize(rest, "--rl-steps", 120);
