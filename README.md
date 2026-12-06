@@ -172,13 +172,23 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 - **Clean From-Scratch 5.05M Pretraining (`vocab=2048`, 1,000 steps / `2.05M` tokens, 6.7 min on GTX 1060)**:
   - `tr_loss = 2.4721` vs `unseen_val_loss = 2.4459` (**`unseen_BPB = 0.988`**, zero overfitting) generating coherent unseen English (*"Once upon a time, a little girl named Lily lived in a small house. She loved to play with her toys..."*).
 
-#### F. Plato's Key Functional Layer Scan & 3-Stage Modular Cognitive Brain Proof (`ce-lab brain-proof`)
+#### F. 3-Tier Multi-Layer Movable Focus Memory (`ce-lab focus-bench`, `SmolLM2-135M`, GTX 1060)
+| Memory / Focus Architecture | Context Length | Active VRAM | Compression | Latency | NIAH Recall (10% / 30% / 50% / 70% / 90%) |
+|---|---:|---:|---:|---:|---|
+| Full FP32 KV Baseline | `1,500–2,048` tok | `62,055 KB` | `1.0×` | `>25,000 ms` | `0/5` (`N/N/N/N/N`) |
+| **3-Tier Movable Focus + INT8** | `1,911` tok | `3,135.6 KB` | **`27.4×`** | **`658 ms`** | **`5/5` (`Y/Y/Y/Y/Y`)** |
+| **3-Tier Movable Focus + INT8** | `7,544` tok | `3,146.9 KB` | **`107.9×`** | **`612 ms`** | **`5/5` (`Y/Y/Y/Y/Y`)** |
+| **3-Tier Movable Focus + INT8** | `29,259` tok | `3,190.8 KB` | **`412.6×`** | **`622 ms`** | **`5/5` (`Y/Y/Y/Y/Y`)** |
+
+#### G. Plato's Key Functional Layer Scan & 3-Stage Modular Cognitive Brain Proof (`ce-lab brain-proof`)
 - **Functional Layer Scan (`SmolLM2-360M -> SmolLM2-135M`, closed-form Orthogonal Procrustes + Scale, zero gradient descent)**:
   - Reproduces *"Similar Layers ≠ Swappable Layers"*: Layers `16 -> 15` (`Cos=0.9970, CKA=0.9986`) = **`0.0%`** flip; Layers `26 -> 25` & `28 -> 27` (`Cos=0.932–0.939`) = **`87.5%` Self-Swap**, **`25.0%` Plato's Key Flip** vs **`0.0%` Random Control**!
-- **Adaptive Focus Exit Gate (Trap #4 solved)**: Normal English = **`1.00` loops** | Easy Arithmetic = **`3.00` loops** | Hard Algebra/Logic = **`5.73` loops**!
-- **3-Stage Modular Offload + Zero-Retraining Procrustes Hot-Swap (80 strictly unseen problems)**:
-  - Frozen `SmolLM2-135M` alone: `7.5%` → + Latent Bridge + Math/Logic Cortex v1: `8.8%` (`router_gate=1.00`) → Independent Math/Logic Cortex v2 (`480K` params): `21.2%` overall (**`71.7%–84.9%`** unseen Formal Logic with procedural typos!).
-  - **Zero-Retraining Procrustes Hot-Swap (`v2 -> frozen Language + frozen v1 Bridge`)**: **`10.0%`** vs `7.5%` raw unaligned swap (`v2->v1 Unseen Cos = 0.8173, CKA = 0.5862`).
+- **Adaptive Focus Exit Gate (`MathLogicBrain`, Trap #4 solved)**: Normal English = **`1.00` loops** | Easy Arithmetic = **`3.00` loops** | Hard Algebra/Logic = **`5.73` loops**!
+- **3-Stage Modular Offload + Carry-Chain Scratchpad Proof (80 strictly unseen arithmetic/algebra/typo word-problem/logic prompts)**:
+  - Frozen `SmolLM2-135M` ALONE (Math Brain OFF): **`5.0%`**
+  - `SmolLM2-135M` + ACTIVE Carry-Chain Math/Logic Cortex (Latent Bridge & End-to-End Offload): **`11.2%`** (**`2.24×` lift over `SmolLM2-135M` alone**)
+  - Autoregressive Reverse-Digit Carry-Chain `MathLogicSeqBrain` (`910K` params, `d=192`, `2×4` loops, SFT): **`35.0%` overall** (**`7×`** `SmolLM2-135M` alone: `25.0%` Arithmetic, `36.0%` 2-Step Algebra, `17.6%` Disjoint Typo Word-Problems, **`86.4%` Formal Logic**!)
+  - Zero-Retraining Procrustes Hot-Swap (`v2 -> frozen Language + frozen v1 Bridge`): `v2->v1 Unseen Cos = 0.8989, CKA = 0.7998` (`10.0%` vs `7.5%` raw unaligned swap on the 6-loop classification bridge).
 
 ---
 

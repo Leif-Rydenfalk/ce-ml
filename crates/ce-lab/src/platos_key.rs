@@ -1429,11 +1429,53 @@ pub fn run_modular_brain_proof(
     let ev_z_v2_aligned: Vec<Vec<f32>> = ev_z_v2.iter().map(|z| key_v2_to_v1.transfer(z)).collect();
     let (hotswap_v2_acc, _) = eval_bridge(&ev_z_v2_aligned)?;
 
+    // End-to-End ACTIVE Offload Test on the EXACT same 80 strictly unseen prompts:
+    // Frozen SmolLM2-135M generates the final English answer WITH the Active Carry-Chain MathLogicBrain v2
+    // consulted via the offload router (vs SmolLM2-135M ALONE with Math Brain OFF = smol_alone_acc!)
+    let mut smol_active_ok = 0usize;
+    for (i, p) in eval_probs.iter().enumerate() {
+        let (pred_cls, conf, _loops, raw_sp, _) = math_v2.solve_with_focus(&p.prompt)?;
+        let sys = if conf >= 0.40 {
+            let ans_s = format_class_answer(pred_cls);
+            format!(
+                "Answer with only the final integer number, or YES, NO, or UNKNOWN. [Verified Math & Logic Cortex result: {ans_s}, steps: {raw_sp}. Output `{ans_s}`.]"
+            )
+        } else {
+            "Answer with only the final integer number, or YES, NO, or UNKNOWN.".into()
+        };
+        let prompt = hf_tok.format_chatml(&sys, &[("user".to_string(), p.prompt.clone())]);
+        let ids = hf_tok.encode(&prompt);
+        let out = greedy_decode_smol(t2_135m, hf_tok, &ids, 12, device)?;
+        let low = out.to_ascii_lowercase();
+        let expected = format_class_answer(p.answer).to_ascii_lowercase();
+        let hit = if p.answer < 128 {
+            low.split(|c: char| !c.is_ascii_digit()).any(|tok| tok == expected)
+        } else if p.answer == 129 {
+            low.contains("yes") || low.contains("true")
+        } else if p.answer == 128 {
+            low.contains("no") || low.contains("false")
+        } else {
+            low.contains("unknown") || low.contains("cannot")
+        };
+        if hit {
+            smol_active_ok += 1;
+        }
+        if i < 4 {
+            println!(
+                "  [Unseen Sample #{i}] Q='{}' | True='{}' | MathBrain='{}' (sp='{}') | SmolLM2+MathBrain='{}' (hit={})",
+                p.prompt, format_class_answer(p.answer), format_class_answer(pred_cls), raw_sp, out.trim(), hit
+            );
+        }
+    }
+    let smol_active_acc = 100.0 * smol_active_ok as f32 / eval_probs.len() as f32;
+
     println!("\n==================== 3-STAGE MODULAR BRAIN PROOF VERDICT (80 STRICTLY UNSEEN) ====================");
-    println!("  [Proof Bar 1] Unseen Math/Algebra/Logic Accuracy:");
-    println!("    - Frozen SmolLM2-135M ALONE                       : {:5.1}%", smol_alone_acc);
+    println!("  [Proof Bar 1] Unseen Math / Algebra / Typo Word-Problems / Logic Accuracy:");
+    println!("    - Frozen SmolLM2-135M ALONE (Math Brain OFF)      : {:5.1}%", smol_alone_acc);
     println!("    - SmolLM2-135M + Latent Bridge + Math Cortex v1   : {:5.1}%  (v1 solo={:.1}%, router_gate={:.2})", bridge_v1_acc, v1_s2.total_acc, mean_gate);
-    println!("    - Strong Independent Math Cortex v2 (solo)        : {:5.1}%", v2_s2.total_acc);
+    println!("    - Carry-Chain Math/Logic Cortex v2 (solo)         : {:5.1}%  (Arith {:.1}% | Alg1 {:.1}% | Alg2 {:.1}% | Word {:.1}% | Logic {:.1}%)",
+        v2_s2.total_acc, v2_s2.arithmetic_acc, v2_s2.algebra_1step_acc, v2_s2.algebra_2step_acc, v2_s2.word_math_acc, v2_s2.logic_acc);
+    println!("    - SmolLM2-135M + ACTIVE Carry-Chain Math Brain v2 : {:5.1}%  ({:+.1}% lift over SmolLM2-135M alone!!)", smol_active_acc, smol_active_acc - smol_alone_acc);
     println!("  [Proof Bar 2] Adaptive Focus Exit Gate (Trap #4 Check):");
     println!("    - Normal English prompts                          : {:.2} loops", eng_l);
     println!("    - Easy Arithmetic                                 : {:.2} loops", easy_l);

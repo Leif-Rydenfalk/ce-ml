@@ -2,6 +2,7 @@
 //! Procedural Algebra GRPO-RL (>50% Unseen), and Continuous Awake-TTT Production Server!
 
 mod ab_tinystories;
+mod focus_memory;
 mod hf_loader;
 mod kv_quality;
 mod math_rl;
@@ -88,6 +89,12 @@ fn main() {
                 let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
                 let (_, model, _) = load_hf_llama_model(&model_dir, 1024, &device)?;
                 kv_quality::run_smol_speed_bench(&model, &device)
+            }
+            "focus-bench" => {
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", "/home/asdfghj/data/models/SmolLM2-135M-Instruct"));
+                let (_, model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
+                let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
+                focus_memory::run_movable_focus_bench(&model, &tok, &device)
             }
             "math-rl" => {
                 let sft = arg_usize(rest, "--sft-steps", 650);

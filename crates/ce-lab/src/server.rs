@@ -19,10 +19,11 @@ use ce_tensor::{no_grad, Device, Result, Rng};
 use ce_train::{clip_grad_norm, AdamW, Optimizer};
 use serde::{Deserialize, Serialize};
 
+use crate::focus_memory::AgentFocusOrchestrator;
 use crate::hf_loader::HfBpeTokenizer;
 use crate::math_rl::{
-    eval_unseen_algebra, format_class_answer, generate_problem, grpo_rl_step, AlgebraBrain,
-    AlgebraEvalScores, AlgebraProblem, AwakeTttStatus, ALG_SEQ_LEN,
+    eval_unseen_algebra, format_class_answer, generate_problem, grpo_rl_step, humanize_scratchpad,
+    pack_train_pair, AlgebraBrain, AlgebraEvalScores, AlgebraProblem, AwakeTttStatus, ALG_SEQ_LEN,
 };
 use crate::platos_key::PlatonicMoESystem;
 
@@ -122,27 +123,28 @@ impl AwakeEngine {
 
         // 2. Online GRPO RL steps on fresh verifiable problems
         for _ in 0..n_grpo_steps {
-            let _ = grpo_rl_step(&self.brain, &params, &mut self.opt, 16, 4, 3e-4, &mut self.rng, device)?;
+            let _ = grpo_rl_step(&self.brain, &params, &mut self.opt, 6, 4, 3e-4, &mut self.rng, device)?;
             self.awake_steps += 1;
-            self.rollouts_verified += 16 * 4;
+            self.rollouts_verified += 6 * 4;
         }
 
         // 3. Rehearsal micro-step on buffered hard mistakes (prevents catastrophic forgetting!)
         if self.replay_mistakes.len() >= 16 {
             let bs = 16usize;
-            let mut ids = Vec::with_capacity(bs * ALG_SEQ_LEN);
-            let mut ans = Vec::with_capacity(bs);
+            let mut x_batch = Vec::with_capacity(bs * ALG_SEQ_LEN);
+            let mut y_batch = Vec::with_capacity(bs * ALG_SEQ_LEN);
             for _ in 0..bs {
                 let p = &self.replay_mistakes[self.rng.next_usize(self.replay_mistakes.len())];
-                ids.extend_from_slice(&p.tokens);
-                ans.push(p.answer);
+                let (x, y) = pack_train_pair(&p.prompt, &p.target_str);
+                x_batch.extend_from_slice(&x);
+                y_batch.extend_from_slice(&y);
             }
             self.opt.zero_grad();
-            let logits = self.brain.forward_batch(&ids, bs)?;
-            let loss = logits.cross_entropy(&ans, u32::MAX)?;
+            let (logits, _, _) = self.brain.forward_seq(&x_batch, bs, ALG_SEQ_LEN)?;
+            let loss = logits.cross_entropy(&y_batch, u32::MAX)?;
             loss.backward()?;
             let _ = clip_grad_norm(&params, 0.5)?;
-            self.opt.step(4e-4)?;
+            self.opt.step(3e-4)?;
             device.flush();
             self.awake_steps += 1;
         }
@@ -168,7 +170,7 @@ impl AwakeEngine {
         self.alice_local_syncs += 1;
         device.sync();
 
-        self.latest_scores = eval_unseen_algebra(&self.brain, 250, 9999)?;
+        self.latest_scores = eval_unseen_algebra(&self.brain, 100, 9999)?;
         self.last_update = Instant::now();
         Ok(self.status())
     }
@@ -635,17 +637,18 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             if req.mode == "math-rl" {
                 let t0 = Instant::now();
                 let norm = extract_math_query(last_user).unwrap_or_else(|| last_user.to_string());
-                let pred = state.awake.lock().unwrap().brain.predict_with_focus(&norm);
+                let pred = state.awake.lock().unwrap().brain.solve_with_focus(&norm);
                 match pred {
-                    Ok((ans, conf, loops, _)) => {
+                    Ok((ans, conf, loops, raw_sp, _)) => {
                         let dt = t0.elapsed().as_secs_f32().max(1e-5);
                         let ans_str = format_class_answer(ans);
+                        let sp = humanize_scratchpad(&raw_sp);
                         let resp = ChatResp {
-                            reply: format!("MathLogicBrain (GRPO-RL, exited after {loops}/6 focus loops): {norm} => {ans_str} (confidence {:.1}%)", conf * 100.0),
-                            tokens: 1,
-                            tok_per_sec: 1.0 / dt,
+                            reply: format!("MathLogicSeqBrain (exited after {loops}/4 focus loops | scratchpad: {sp}): {ans_str} (confidence {:.1}%)", conf * 100.0),
+                            tokens: raw_sp.len().max(1),
+                            tok_per_sec: raw_sp.len().max(1) as f32 / dt,
                             vram_bytes: 0,
-                            kv_cache: "Looped MathLogicBrain".into(),
+                            kv_cache: "Looped Carry-Chain MathLogicBrain".into(),
                             device: state.device.name(),
                             mode: "math-rl".into(),
                         };
@@ -658,19 +661,43 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             }
 
             // Hybrid Brain / Platonic-MoE mode:
-            // 1. Consult GRPO-RL MathLogicBrain on math/algebra/word/logic queries.
-            // 2. Run Heterogeneous Multi-Model Platonic MoE across ALL 3 models (360M + 135M + Student) via Plato's Keys!
+            // 1. If prompt is long (>800 chars), engage 3-Tier Multi-Layer Movable Focus Memory!
+            // 2. Consult Autoregressive Carry-Chain MathLogicBrain on math/algebra/word/logic queries.
+            // 3. Run Heterogeneous Multi-Model Platonic MoE across ALL 3 models (360M + 135M + Student) via Plato's Keys!
+            let mut history = history;
+            let mut focus_note = String::new();
+            if (req.mode == "brain" || req.mode == "moe") && last_user.len() > 800 {
+                let doc_ids = state.smol_tok.encode(last_user);
+                if doc_ids.len() > 220 {
+                    let mut focus = AgentFocusOrchestrator::new(64, 2);
+                    focus.ingest_document(&state.smol_tok, &doc_ids);
+                    let tail_q = &last_user[last_user.len().saturating_sub(180)..];
+                    let (pages, fovea_ids) = focus.move_focus(&state.smol_tok, tail_q);
+                    let focused_text = format!(
+                        "Focused context excerpt:\n{}\n\nQuestion:\n{}",
+                        state.smol_tok.decode(&fovea_ids),
+                        tail_q
+                    );
+                    if let Some(m) = history.iter_mut().rev().find(|(r, _)| r == "user") {
+                        m.1 = focused_text;
+                    }
+                    focus_note = format!(" | FocusPages={pages:?} ({}->{})", doc_ids.len(), fovea_ids.len());
+                }
+            }
+
             let mut system = "You are a helpful, concise, accurate AI assistant running in pure Rust on an NVIDIA GTX 1060 GPU.".to_string();
             let mut moe_trace = String::new();
+            let mut math_cortex_line = String::new();
             if req.mode == "brain" || req.mode == "moe" {
                 if let Some(eq) = extract_math_query(last_user) {
-                    if let Ok((ans, conf)) = state.awake.lock().unwrap().brain.predict_one(&eq) {
-                        if conf >= 0.45 {
+                    if let Ok((ans, conf, loops, raw_sp, _)) = state.awake.lock().unwrap().brain.solve_with_focus(&eq) {
+                        if conf >= 0.55 {
                             let ans_str = format_class_answer(ans);
+                            let sp = humanize_scratchpad(&raw_sp);
                             system.push_str(&format!(
-                                " [Math & Logic Cortex verified solution for `{eq}`: {ans_str} (confidence {:.0}%). Verify and explain clearly in 1-2 short sentences.]",
-                                conf * 100.0
+                                " IMPORTANT: Your dedicated Math & Logic Cortex already computed and verified the exact answer to `{eq}` as `{ans_str}` (steps: {sp}). State the answer `{ans_str}` clearly and briefly explain why in 1-2 short sentences."
                             ));
+                            math_cortex_line = format!(" | MathLogicCortex({loops}/4 loops, {sp}, conf={:.0}%)", conf * 100.0);
                         }
                     }
                 }
@@ -680,7 +707,7 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                     &state.smol_tok,
                     last_user,
                 ) {
-                    moe_trace = trace;
+                    moe_trace = format!("{trace}{math_cortex_line}{focus_note}");
                 }
             }
 
