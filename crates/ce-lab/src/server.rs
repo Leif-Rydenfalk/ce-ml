@@ -550,8 +550,14 @@ pub fn run_unified_server(addr: &str, state: Arc<UnifiedServer>, awake_bg_secs: 
     println!("  Modes      : brain | moe | smollm2-360m | smollm2 | math-rl");
     println!("========================================================================");
 
-    for mut stream in listener.incoming().flatten() {
-        let _ = handle_req(&mut stream, &state);
+    for stream in listener.incoming().flatten() {
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let mut s = stream;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+            let _ = handle_req(&mut s, &st);
+        });
     }
     Ok(())
 }
@@ -586,6 +592,11 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
     }
 
     match (method, path) {
+        ("OPTIONS", _) => {
+            let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+            stream.write_all(hdr.as_bytes())?;
+            stream.flush()
+        }
         ("GET", "/") => {
             let idx = state.web_dir.join("index.html");
             let html = std::fs::read(&idx).unwrap_or_else(|_| b"<h1>ce-lab SmolLM2-135M + Math-RL</h1>".to_vec());
