@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ce-ml Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="6" fill="#11161D"/>
+        <path d="M8 11.5L16 7L24 11.5V20.5L16 25L8 20.5V11.5Z" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
+        <circle cx="16" cy="16" r="3.2" fill="#3B82F6"/>
+      </svg>
+      <span class="brand-name">ce-ml</span>
+      <span class="brand-sub">Pure-Rust GPU Inference Workbench</span>
+    </div>
+
+    <nav class="view-tabs" role="tablist" aria-label="Workspace views">
+      <button type="button" role="tab" class="tab-item" data-view="chat" aria-selected="true">Chat</button>
+      <button type="button" role="tab" class="tab-item" data-view="telemetry" aria-selected="false">Telemetry</button>
+      <button type="button" role="tab" class="tab-item" data-view="benchmarks" aria-selected="false">Benchmarks</button>
+    </nav>
+
+    <div class="header-status" id="headerStatus">Connecting to backend...</div>
+  </header>
+
+  <div class="boot-banner" id="bootBanner" hidden>
+    <div class="boot-banner-text">
+      <strong id="bootPhase">Initializing backend</strong>
+      <span id="bootDetail">Loading SmolLM2 weights onto GPU...</span>
+    </div>
+    <div class="boot-progress-track" aria-hidden="true">
+      <div class="boot-progress-fill" id="bootProgressFill"></div>
+    </div>
+  </div>
+
+  <!-- VIEW 1: LIVE STREAMING CHAT + ROUTING INSPECTOR -->
+  <section class="workspace view-active" id="view-chat" aria-label="Chat workspace">
+    <div class="chat-column">
+      <div class="control-strip">
+        <label class="field">
+          <span>Model route</span>
+          <select id="modeSelect">
+            <option value="brain" selected>Sparse Platonic-MoE (135M fast + 360M + Math)</option>
+            <option value="smollm2-360m">SmolLM2-360M-Instruct</option>
+            <option value="smollm2">SmolLM2-135M-Instruct</option>
+            <option value="math-rl">Carry-Chain Math &amp; Logic Cortex</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>KV cache</span>
+          <select id="kvSelect">
+            <option value="int8" selected>INT8 Quantized (4x smaller)</option>
+            <option value="h2o_int8">H2O + Sink INT8</option>
+            <option value="prealloc_flash">FP32 Prealloc Flash</option>
+            <option value="paged">PagedAttention (block=16)</option>
+            <option value="sliding_sink">SlidingSink</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Temperature</span>
+          <select id="tempSelect">
+            <option value="0.0">0.0 (Greedy)</option>
+            <option value="0.2" selected>0.2 (Focused)</option>
+            <option value="0.5">0.5 (Balanced)</option>
+            <option value="0.8">0.8 (Creative)</option>
+          </select>
+        </label>
+        <button type="button" class="text-action" id="clearChatBtn">New conversation</button>
+      </div>
+
+      <div class="messages" id="messages" role="log" aria-live="polite">
+        <div class="empty-state" id="emptyState">
+          <h1>Talk to the pure-Rust GPU runtime</h1>
+          <p>Messages stream directly from our Vulkan WGSL engine on the GTX 1060. Sparse Platonic routing runs SmolLM2-135M first and escalates to SmolLM2-360M or the Carry-Chain Math Cortex only when needed.</p>
+          <ul class="starter-list" id="starterList">
+            <li><button type="button" class="starter-link" data-prompt="Explain in two clear sentences why WebGPU dispatch overhead matters for 30-layer LLM decode.">Explain why WebGPU dispatch overhead matters for 30-layer LLM decode</button></li>
+            <li><button type="button" class="starter-link" data-prompt="If P then Q. Q is false. Is P true?">Test formal logic offload: If P then Q. Q is false. Is P true?</button></li>
+            <li><button type="button" class="starter-link" data-prompt="A baker makes 17 loaves and sells 6. How many are left?">Test word-problem offload: A baker makes 17 loaves and sells 6</button></li>
+            <li><button type="button" class="starter-link" data-prompt="solve 3*x + 4 = 19">Test algebra offload: solve 3*x + 4 = 19</button></li>
+          </ul>
+        </div>
+      </div>
+
+      <form class="composer" id="chatForm">
+        <textarea id="promptInput" rows="1" placeholder="Ask a question or test logic..." aria-label="Prompt input"></textarea>
+        <div class="composer-actions">
+          <button type="button" class="secondary-btn" id="stopBtn" hidden>Stop</button>
+          <button type="submit" class="primary-btn" id="sendBtn">Send</button>
+        </div>
+      </form>
+    </div>
+
+    <aside class="inspector" aria-label="Live routing inspector">
+      <div class="inspector-block">
+        <h2>Active request route</h2>
+        <dl class="kv-list">
+          <div><dt>Selected path</dt><dd id="inspRoute" class="mono">Idle</dd></div>
+          <div><dt>First-token margin</dt><dd id="inspMargin" class="mono">-</dd></div>
+          <div><dt>Time to first token</dt><dd id="inspTtft" class="mono">-</dd></div>
+          <div><dt>Decode speed</dt><dd id="inspTps" class="mono">-</dd></div>
+          <div><dt>Active KV VRAM</dt><dd id="inspVram" class="mono">-</dd></div>
+          <div><dt>Tokens generated</dt><dd id="inspTokens" class="mono">-</dd></div>
+        </dl>
+      </div>
+
+      <div class="inspector-block">
+        <h2>Math and focus handoff</h2>
+        <dl class="kv-list">
+          <div><dt>Specialist answer</dt><dd id="inspMathAns" class="mono">Not triggered</dd></div>
+          <div><dt>Focus exit loops</dt><dd id="inspMathLoops" class="mono">-</dd></div>
+          <div><dt>Reasoning trace</dt><dd id="inspMathTrace" class="mono trace-wrap">-</dd></div>
+          <div><dt>Saccade pages</dt><dd id="inspFocusPages" class="mono">Full prompt</dd></div>
+        </dl>
+      </div>
+
+      <div class="inspector-block">
+        <h2>Backend runtime</h2>
+        <dl class="kv-list">
+          <div><dt>GPU device</dt><dd id="inspDevice">Connecting...</dd></div>
+          <div><dt>Total parameters</dt><dd id="inspParams" class="mono">-</dd></div>
+          <div><dt>Plato 360M-135M Cos</dt><dd id="inspPlatoCos" class="mono">-</dd></div>
+          <div><dt>Sparse chat split</dt><dd id="inspSparseSplit" class="mono">-</dd></div>
+        </dl>
+      </div>
+    </aside>
+  </section>
+
+  <!-- VIEW 2: LIVE SYSTEM TELEMETRY -->
+  <section class="page-view" id="view-telemetry" hidden aria-label="System telemetry">
+    <div class="page-inner">
+      <div class="page-header-row">
+        <div>
+          <h1>Live runtime telemetry</h1>
+          <p>Real-time metrics pulled directly from the Rust backend on the GTX 1060 node.</p>
+        </div>
+        <button type="button" class="primary-btn" id="awakeStepBtn">Run Awake-TTT step</button>
+      </div>
+
+      <div class="telemetry-grid">
+        <div class="data-panel">
+          <h2>Plato's Key alignment</h2>
+          <dl class="kv-list" id="platoTelemetry">
+            <div><dt>Status</dt><dd class="mono">Loading...</dd></div>
+          </dl>
+        </div>
+
+        <div class="data-panel">
+          <h2>Sparse router counters</h2>
+          <dl class="kv-list" id="sparseTelemetry">
+            <div><dt>Status</dt><dd class="mono">Loading...</dd></div>
+          </dl>
+        </div>
+
+        <div class="data-panel">
+          <h2>Awake-TTT online learning</h2>
+          <dl class="kv-list" id="awakeTelemetry">
+            <div><dt>Status</dt><dd class="mono">Loading...</dd></div>
+          </dl>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 3: VERIFIED BENCHMARKS -->
+  <section class="page-view" id="view-benchmarks" hidden aria-label="Verified benchmarks">
+    <div class="page-inner">
+      <div class="page-header-row">
+        <div>
+          <h1>Verified hardware benchmarks</h1>
+          <p>Measured on an NVIDIA GTX 1060 6GB using independent open-source evaluators (PyTorch 2.15, EleutherAI lm_eval 0.4.13, and llama-bench CUDA).</p>
+        </div>
+      </div>
+
+      <div class="table-section">
+        <h2>Downstream intelligence (external EleutherAI lm_eval, n=100, INT8 KV)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Model configuration</th>
+                <th class="num">PIQA acc</th>
+                <th class="num">PIQA norm</th>
+                <th class="num">ARC-Easy</th>
+                <th class="num">LAMBADA acc</th>
+                <th class="num">LAMBADA PPL</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>SmolLM2-135M standalone</td>
+                <td class="num">62.0%</td>
+                <td class="num">68.0%</td>
+                <td class="num">46.0%</td>
+                <td class="num">35.0%</td>
+                <td class="num">36.78</td>
+                <td>Fast baseline (61.7 tok/s)</td>
+              </tr>
+              <tr>
+                <td>SmolLM2-360M standalone</td>
+                <td class="num">66.0%</td>
+                <td class="num">67.0%</td>
+                <td class="num">48.0%</td>
+                <td class="num">37.0%</td>
+                <td class="num">23.24</td>
+                <td>Stronger standalone (52.9 tok/s)</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Platonic-MoE (0.78x360M + 0.22x135M)</td>
+                <td class="num">71.0%</td>
+                <td class="num">73.0%</td>
+                <td class="num">48.0%</td>
+                <td class="num">40.0%</td>
+                <td class="num">18.20</td>
+                <td>Beats 360M alone (+5% PIQA, -5.04 PPL)</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>Sparse Platonic-MoE (135M fast + sparse 360M)</td>
+                <td class="num">69.0%</td>
+                <td class="num">71.0%</td>
+                <td class="num">46.0%</td>
+                <td class="num">38.0%</td>
+                <td class="num">18.57</td>
+                <td>Skips 360M on 22.0% of evals, still beats 360M</td>
+              </tr>
+              <tr>
+                <td>Plato-Inject (Layer 26 to 25 Procrustes, alpha 0.25)</td>
+                <td class="num">67.0%</td>
+                <td class="num">72.0%</td>
+                <td class="num">45.0%</td>
+                <td class="num">33.0%</td>
+                <td class="num">37.18</td>
+                <td>+5% PIQA over 135M, flat on ARC-E and LAMBADA</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="table-section">
+        <h2>Throughput vs native CUDA baseline (SmolLM2-135M, GTX 1060 6GB)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Engine</th>
+                <th>Precision / KV</th>
+                <th class="num">Prefill (pp512)</th>
+                <th class="num">Decode (tg128)</th>
+                <th class="num">KV VRAM</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>ce-ml (Pure Rust WGSL)</td>
+                <td>FP32 / FP32 PreallocFlash</td>
+                <td class="num">625.4 tok/s</td>
+                <td class="num">69.9 tok/s</td>
+                <td class="num">28,800 KB</td>
+              </tr>
+              <tr>
+                <td>ce-ml (Pure Rust WGSL)</td>
+                <td>FP32 / QuantizedInt8</td>
+                <td class="num">629.3 tok/s</td>
+                <td class="num">66.3 tok/s</td>
+                <td class="num">7,650 KB</td>
+              </tr>
+              <tr>
+                <td>ce-ml (Pure Rust WGSL)</td>
+                <td>FP32 / H2O-INT8 (256)</td>
+                <td class="num">301.3 tok/s</td>
+                <td class="num">59.8 tok/s</td>
+                <td class="num">3,060 KB</td>
+              </tr>
+              <tr>
+                <td>llama.cpp (llama-bench CUDA)</td>
+                <td>F16 / F16 (-fa 1)</td>
+                <td class="num">8,034.0 tok/s</td>
+                <td class="num">198.1 tok/s</td>
+                <td class="num">Baseline (2.8x faster decode)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="table-section">
+        <h2>Modular cognitive offload (80 strictly unseen math, algebra, and logic prompts)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Configuration</th>
+                <th class="num">Unseen accuracy</th>
+                <th>Key metric</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Frozen SmolLM2-135M alone (Math Cortex off)</td>
+                <td class="num">5.0%</td>
+                <td>4 / 80 baseline</td>
+              </tr>
+              <tr>
+                <td>Layer-20 Binary Offload Router</td>
+                <td class="num">100.0% recall</td>
+                <td>0.0% false positive rate on plain English</td>
+              </tr>
+              <tr>
+                <td>Carry-Chain MathLogicSeqBrain (910K solo)</td>
+                <td class="num">27.5% (31% full)</td>
+                <td>81.8% to 90.9% unseen formal logic; 1.17 to 4.00 loops</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>SmolLM2-135M + Routed Direct Offload</td>
+                <td class="num">27.5%</td>
+                <td>5.5x lift, 100% of specialist accuracy captured</td>
+              </tr>
+              <tr class="row-highlight">
+                <td>SmolLM2-135M + Prefix-Verbalized Offload</td>
+                <td class="num">30.0%</td>
+                <td>6.0x lift over SmolLM2-135M alone</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

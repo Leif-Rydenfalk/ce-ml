@@ -10,17 +10,13 @@ mod platos_key;
 mod server;
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
-use ce_tensor::{Device, Result, Rng};
-use ce_train::{AdamW, AdamWConfig};
+use ce_tensor::{Device, Result};
 
 use crate::hf_loader::{load_hf_llama_model, HfBpeTokenizer};
 use crate::math_rl::train_and_bench_algebra_rl;
 use crate::platos_key::PlatonicMoESystem;
-use crate::server::{run_unified_server, AwakeEngine, UnifiedServer};
+use crate::server::{run_production_server, ServerConfig};
 
 fn arg_str(args: &[String], flag: &str, default: &str) -> String {
     for i in 0..args.len() {
@@ -135,69 +131,17 @@ fn main() {
                 platos_key::run_modular_brain_proof(&t1, &t2, &tok, &device)
             }
             "serve" => {
-                let t1_dir = PathBuf::from(arg_str(rest, "--t1-dir", &default_path("models/SmolLM2-360M-Instruct")));
-                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
-                let addr = arg_str(rest, "--addr", "0.0.0.0:8787");
-                let web_dir = PathBuf::from(arg_str(rest, "--web", "crates/ce-wasm/web"));
-                let sft = arg_usize(rest, "--sft-steps", 650);
-                let rl = arg_usize(rest, "--rl-steps", 100);
-                let plato_steps = arg_usize(rest, "--plato-steps", 160);
-                let awake_secs = arg_usize(rest, "--awake-secs", 45) as u64;
-
-                let t0 = Instant::now();
-                println!("Loading FREE local Teacher 1: SmolLM2-360M-Instruct onto {}...", device.name());
-                let (smol360_vm, smol360_model, _) = load_hf_llama_model(&t1_dir, 512, &device)?;
-                println!("Loading FREE local Teacher 2: SmolLM2-135M-Instruct onto {}...", device.name());
-                let (smol_vm, smol_model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
-                let smol_tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
-                println!(
-                    "Loaded BOTH Free Local Teachers ({:.1}M + {:.1}M params) in {:.2}s!",
-                    smol360_vm.num_params() as f64 / 1e6,
-                    smol_vm.num_params() as f64 / 1e6,
-                    t0.elapsed().as_secs_f32()
-                );
-
-                // 1. Run Plato's Key calibration, functional layer-swap, free teacher generation, & Student alignment!
-                let plato = PlatonicMoESystem::bootstrap_and_train(
-                    &smol360_model,
-                    &smol_model,
-                    &smol_tok,
-                    &device,
-                    plato_steps,
-                )?;
-
-                // 2. Train GRPO-RL AlgebraBrain on GPU before opening server!
-                let (alg_vm, alg_brain, _s1, s2) = train_and_bench_algebra_rl(&device, sft, rl)?;
-                let alg_opt = AdamW::new(alg_vm.params(), AdamWConfig::default());
-                let awake = AwakeEngine {
-                    brain: alg_brain,
-                    vm: alg_vm,
-                    opt: alg_opt,
-                    rng: Rng::seed_from_u64(20261206),
-                    replay_mistakes: Vec::new(),
-                    awake_steps: sft + rl,
-                    rollouts_verified: rl * 32 * 6,
-                    alice_local_syncs: 0,
-                    outer_weights: Vec::new(),
-                    outer_mom: Vec::new(),
-                    latest_scores: s2,
-                    last_update: Instant::now(),
+                let cfg = ServerConfig {
+                    t1_dir: PathBuf::from(arg_str(rest, "--t1-dir", &default_path("models/SmolLM2-360M-Instruct"))),
+                    model_dir: PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct"))),
+                    addr: arg_str(rest, "--addr", "0.0.0.0:8787"),
+                    web_dir: PathBuf::from(arg_str(rest, "--web", "apps/web")),
+                    sft_steps: arg_usize(rest, "--sft-steps", 200),
+                    rl_steps: arg_usize(rest, "--rl-steps", 20),
+                    plato_steps: arg_usize(rest, "--plato-steps", 80),
+                    awake_secs: arg_usize(rest, "--awake-secs", 90) as u64,
                 };
-
-                let state = Arc::new(UnifiedServer {
-                    device,
-                    smol360_vm,
-                    smol360_model,
-                    smol_vm,
-                    smol_model,
-                    smol_tok,
-                    web_dir,
-                    awake: Mutex::new(awake),
-                    plato: Mutex::new(plato),
-                    sparse_total_evals: AtomicUsize::new(0),
-                    sparse_escalated_evals: AtomicUsize::new(0),
-                });
-                run_unified_server(&addr, state, awake_secs)
+                run_production_server(cfg, device)
             }
             _ => {
                 eprintln!("ce-lab — Honest TinyStories A/B, Plato's Key Multi-Model MoE, Algebra GRPO-RL & Awake-TTT Server");

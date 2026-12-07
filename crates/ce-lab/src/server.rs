@@ -1,32 +1,35 @@
-//! Unified Production GPU Server (`ce-lab serve`) running on `debian` GTX 1060:
-//! - Serves **REAL Pretrained `SmolLM2-135M-Instruct`** inside OUR OWN pure-Rust `ce-ml` GPU engine
-//!   with hot-swappable `SmartKvCache` (`h2o_int8`, `prealloc_flash`, `int8`, `paged`, `sliding_sink`)!
-//! - Runs our **GRPO-RL Trained `AlgebraBrain`** (`>50%` unseen arithmetic & basic algebra!)
-//! - Runs a **Continuous Awake-TTT Online Self-Improvement Loop** in real time (evaluating fresh
-//!   unseen math/algebra tests, buffering hard failures, and running safe GRPO+SFT updates while awake!)
-//! - Exposes `/api/info`, `/api/chat` (modes: `smollm2`, `brain`, `math-rl`), `/api/awake`, and `/api/awake/step`
-//!   so `ce-llm` on MacBook and mobile browsers on your phone reach EVERYTHING seamlessly!
+//! Production Backend HTTP + SSE Server (`ce-lab serve`) for Pure-Rust `ce-ml` on GPU.
+//!
+//! Architecture:
+//! - Instant non-blocking `TcpListener::bind` (<50 ms) while models + Plato's Key + Math Cortex
+//!   initialize asynchronously in a background bootstrap thread (`/api/health` reports exact progress).
+//! - Clean separation of static frontend assets (`apps/web/*`) and JSON/SSE API (`/api/*`, `/v1/*`).
+//! - Real token-by-token Server-Sent Events streaming (`POST /api/chat/stream`) with `X-Accel-Buffering: no`.
+//! - Explicit `gpu_lock` serialization so concurrent HTTP requests and Awake-TTT never race on Vulkan.
+//! - True Sparse Confidence-Gated Platonic Routing (`135M` fast path, sparse `360M` escalation) +
+//!   Math/Logic Cortex carry-chain offload + Paged Saccade retrieval on long documents.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ce_infer::{NucleusSampler, Sampler, SamplingConfig};
 use ce_nn::{KvCacheKind, TransformerLM, VarMap};
 use ce_tensor::{no_grad, Device, Result, Rng};
-use ce_train::{clip_grad_norm, AdamW, Optimizer};
+use ce_train::{clip_grad_norm, AdamW, AdamWConfig, Optimizer};
 use serde::{Deserialize, Serialize};
 
 use crate::focus_memory::AgentFocusOrchestrator;
-use crate::hf_loader::HfBpeTokenizer;
+use crate::hf_loader::{load_hf_llama_model, HfBpeTokenizer};
 use crate::math_rl::{
     eval_unseen_algebra, format_class_answer, generate_problem, grpo_rl_step, humanize_scratchpad,
-    pack_train_pair, AlgebraBrain, AlgebraEvalScores, AlgebraProblem, AwakeTttStatus, ALG_SEQ_LEN,
+    pack_train_pair, train_and_bench_algebra_rl, AlgebraBrain, AlgebraEvalScores, AlgebraProblem,
+    AwakeTttStatus, ALG_SEQ_LEN,
 };
-use crate::platos_key::PlatonicMoESystem;
+use crate::platos_key::{PlatonicMoESystem, PlatosKeyReport};
 
 #[derive(Debug, Deserialize)]
 struct ChatReq {
@@ -41,10 +44,10 @@ struct ChatReq {
     mode: String,
 }
 
-fn def_temp() -> f32 { 0.3 }
-fn def_kv() -> String { "prealloc_flash".into() }
+fn def_temp() -> f32 { 0.2 }
+fn def_kv() -> String { "int8".into() }
 fn def_max() -> usize { 128 }
-fn def_mode() -> String { "smollm2".into() }
+fn def_mode() -> String { "brain".into() }
 
 #[derive(Debug, Deserialize)]
 struct ApiMsg {
@@ -61,6 +64,19 @@ struct ChatResp {
     kv_cache: String,
     device: String,
     mode: String,
+    route: String,
+    ttft_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BootStatus {
+    pub phase: String,
+    pub progress_pct: u8,
+    pub detail: String,
+    pub models_ready: bool,
+    pub plato_ready: bool,
+    pub math_ready: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +95,22 @@ struct InfoResp {
     awake_unseen_algebra_acc: f32,
     plato_student_cos: f32,
     plato_t1_t2_cos: f32,
+    boot: BootStatus,
+    uptime_secs: u64,
+    requests_served: usize,
+    tokens_generated: usize,
+    sparse_fast_135m: usize,
+    sparse_escalated_360m: usize,
+    math_offloads: usize,
+    last_tok_per_sec: f32,
+}
+
+pub struct LoadedModels {
+    pub smol360_vm: VarMap,
+    pub smol360_model: TransformerLM,
+    pub smol_vm: VarMap,
+    pub smol_model: TransformerLM,
+    pub smol_tok: HfBpeTokenizer,
 }
 
 pub struct AwakeEngine {
@@ -97,9 +129,6 @@ pub struct AwakeEngine {
 }
 
 impl AwakeEngine {
-    /// Run 1 live "Awake-TTT + Local-ALICE DiLoCo" online self-improvement burst on `debian` GPU:
-    /// probes unseen math+logic problems, buffers mistakes, runs GRPO RL + hard-mistake rehearsal,
-    /// and applies Local-ALICE DiLoCo Nesterov outer momentum (zero WAN latency!) every burst!
     pub fn step_awake(&mut self, device: &Device, n_grpo_steps: usize) -> Result<AwakeTttStatus> {
         let params = self.vm.params();
         if self.outer_weights.is_empty() {
@@ -109,7 +138,6 @@ impl AwakeEngine {
                 self.outer_weights.push(v);
             }
         }
-        // 1. Probe 16 fresh unseen problems & collect any failures into replay buffer
         for _ in 0..16 {
             let p = generate_problem(&mut self.rng, false);
             if let Ok((pred, _)) = self.brain.predict_one(&p.prompt) {
@@ -121,38 +149,33 @@ impl AwakeEngine {
                 }
             }
         }
-
-        // 2. Online GRPO RL steps on fresh verifiable problems
         for _ in 0..n_grpo_steps {
             let _ = grpo_rl_step(&self.brain, &params, &mut self.opt, 6, 4, 3e-4, &mut self.rng, device)?;
             self.awake_steps += 1;
             self.rollouts_verified += 6 * 4;
         }
-
-        // 3. Rehearsal micro-step on buffered hard mistakes (prevents catastrophic forgetting!)
         if self.replay_mistakes.len() >= 16 {
-            let bs = 16usize;
-            let mut x_batch = Vec::with_capacity(bs * ALG_SEQ_LEN);
-            let mut y_batch = Vec::with_capacity(bs * ALG_SEQ_LEN);
-            for _ in 0..bs {
-                let p = &self.replay_mistakes[self.rng.next_usize(self.replay_mistakes.len())];
+            let b = 16usize;
+            let mut batch_x = Vec::with_capacity(b * ALG_SEQ_LEN);
+            let mut batch_y = Vec::with_capacity(b * ALG_SEQ_LEN);
+            for _ in 0..b {
+                let idx = self.rng.next_usize(self.replay_mistakes.len());
+                let p = &self.replay_mistakes[idx];
                 let (x, y) = pack_train_pair(&p.prompt, &p.target_str);
-                x_batch.extend_from_slice(&x);
-                y_batch.extend_from_slice(&y);
+                batch_x.extend_from_slice(&x);
+                batch_y.extend_from_slice(&y);
             }
             self.opt.zero_grad();
-            let (logits, _, _) = self.brain.forward_seq(&x_batch, bs, ALG_SEQ_LEN)?;
-            let loss = logits.cross_entropy(&y_batch, u32::MAX)?;
+            let (logits, _, _) = self.brain.forward_seq(&batch_x, b, ALG_SEQ_LEN)?;
+            let loss = logits.cross_entropy(&batch_y, u32::MAX)?;
             loss.backward()?;
             let _ = clip_grad_norm(&params, 0.5)?;
             self.opt.step(3e-4)?;
             device.flush();
             self.awake_steps += 1;
         }
-
-        // 4. Local-ALICE DiLoCo outer Nesterov momentum sync (beta=0.9, lr_outer=0.7) directly on debian!
-        let beta = 0.9f32;
-        let outer_lr = 0.7f32;
+        let beta = 0.7f32;
+        let outer_lr = 0.35f32;
         for (i, p) in params.iter().enumerate() {
             let inner = p.to_vec()?;
             let outer = &mut self.outer_weights[i];
@@ -161,7 +184,6 @@ impl AwakeEngine {
             for j in 0..inner.len() {
                 let pseudo_g = outer[j] - inner[j];
                 mom[j] = beta * mom[j] + pseudo_g;
-                // Nesterov lookahead step
                 outer[j] -= outer_lr * (pseudo_g + beta * mom[j]);
                 next_w[j] = outer[j];
             }
@@ -189,177 +211,54 @@ impl AwakeEngine {
     }
 }
 
-pub struct UnifiedServer {
-    pub device: Device,
-    pub smol360_vm: VarMap,
-    pub smol360_model: TransformerLM,
-    pub smol_vm: VarMap,
-    pub smol_model: TransformerLM,
-    pub smol_tok: HfBpeTokenizer,
+pub struct ServerConfig {
+    pub addr: String,
+    pub t1_dir: PathBuf,
+    pub model_dir: PathBuf,
     pub web_dir: PathBuf,
-    pub awake: Mutex<AwakeEngine>,
-    pub plato: Mutex<PlatonicMoESystem>,
+    pub sft_steps: usize,
+    pub rl_steps: usize,
+    pub plato_steps: usize,
+    pub awake_secs: u64,
+}
+
+pub struct AppState {
+    pub device: Device,
+    pub web_dir: PathBuf,
+    pub started_at: Instant,
+    pub boot: RwLock<BootStatus>,
+    pub models: RwLock<Option<Arc<LoadedModels>>>,
+    pub plato: RwLock<Option<Arc<Mutex<PlatonicMoESystem>>>>,
+    pub awake: RwLock<Option<Arc<Mutex<AwakeEngine>>>>,
+    pub plato_report_cache: RwLock<Option<PlatosKeyReport>>,
+    pub awake_status_cache: RwLock<Option<AwakeTttStatus>>,
+    pub gpu_lock: Mutex<()>,
+    pub requests_served: AtomicUsize,
+    pub tokens_generated: AtomicUsize,
     pub sparse_total_evals: AtomicUsize,
     pub sparse_escalated_evals: AtomicUsize,
+    pub sparse_chat_fast: AtomicUsize,
+    pub sparse_chat_escalated: AtomicUsize,
+    pub math_offloads: AtomicUsize,
+    pub last_tps_x10: AtomicU64,
 }
 
-fn logit_stats(row: &[f32]) -> (f32, f32, usize, f32) {
-    let mut max_v = f32::NEG_INFINITY;
-    let mut second_v = f32::NEG_INFINITY;
-    let mut best_id = 0usize;
-    for (i, &x) in row.iter().enumerate() {
-        if x > max_v {
-            second_v = max_v;
-            max_v = x;
-            best_id = i;
-        } else if x > second_v {
-            second_v = x;
+impl AppState {
+    fn set_boot(&self, phase: &str, pct: u8, detail: &str, models_ready: bool, plato_ready: bool, math_ready: bool, err: Option<String>) {
+        if let Ok(mut g) = self.boot.write() {
+            g.phase = phase.to_string();
+            g.progress_pct = pct;
+            g.detail = detail.to_string();
+            g.models_ready = models_ready;
+            g.plato_ready = plato_ready;
+            g.math_ready = math_ready;
+            g.error = err;
         }
     }
-    let lse = max_v + row.iter().map(|&x| (x - max_v).exp()).sum::<f32>().ln();
-    let margin = (max_v - second_v).max(0.0);
-    (margin, lse, best_id, max_v - lse)
 }
 
-/// Exact normalized Product-of-Experts log-probability fusion:
-/// `log q(v) = wa * log p_a(v) + wb * log p_b(v) - log Z`, guaranteeing `sum_v q(v) == 1.0`.
-fn fused_logprob_row(row_a: &[f32], row_b: &[f32], wa: f32, wb: f32, target_id: usize) -> (f32, usize, f32) {
-    let (_, lse_a, _, _) = logit_stats(row_a);
-    let (_, lse_b, _, _) = logit_stats(row_b);
-    let mut max_s = f32::NEG_INFINITY;
-    let mut best_id = 0usize;
-    let mut scores = Vec::with_capacity(row_a.len());
-    for i in 0..row_a.len() {
-        let s = wa * (row_a[i] - lse_a) + wb * (row_b[i] - lse_b);
-        if s > max_s {
-            max_s = s;
-            best_id = i;
-        }
-        scores.push(s);
-    }
-    let lse_z = max_s + scores.iter().map(|&s| (s - max_s).exp()).sum::<f32>().ln();
-    (scores[target_id] - lse_z, best_id, scores[best_id] - lse_z)
-}
-
-/// True Sparse Confidence-Gated Generation:
-/// Runs fast `SmolLM2-135M` prefill first; if `135M` is confident on the first response token
-/// (`margin >= 2.2`), decodes straight on `135M` (~60-68 tok/s, zero `360M` compute!).
-/// Only escalates to `SmolLM2-360M` when `135M` is uncertain (`margin < 2.2`).
-#[allow(clippy::too_many_arguments)]
-pub fn generate_sparse_platonic(
-    m135: &TransformerLM,
-    m360: &TransformerLM,
-    tok: &HfBpeTokenizer,
-    device: &Device,
-    system: &str,
-    history: &[(String, String)],
-    kv_name: &str,
-    temperature: f32,
-    max_new: usize,
-    margin_threshold: f32,
-) -> Result<(String, usize, f32, usize, String, bool, f32)> {
-    let prompt_text = tok.format_chatml(system, history);
-    let mut prompt_ids = tok.encode(&prompt_text);
-    let max_ctx = m135.config.max_seq_len.min(m360.config.max_seq_len);
-    if prompt_ids.len() + max_new + 4 > max_ctx {
-        let keep = max_ctx.saturating_sub(max_new + 8).max(32);
-        let start = prompt_ids.len().saturating_sub(keep);
-        prompt_ids = prompt_ids[start..].to_vec();
-    }
-    let cap = (prompt_ids.len() + max_new + 4).min(max_ctx);
-    let kind = match kv_name {
-        "int8" => KvCacheKind::QuantizedInt8 { capacity: cap },
-        "paged" => KvCacheKind::Paged { block_size: 16, max_blocks: (cap + 15) / 16 },
-        "sliding_sink" => KvCacheKind::SlidingSink {
-            sink_len: 4,
-            window_size: cap.saturating_sub(4).max(32),
-        },
-        "h2o_int8" => KvCacheKind::H2oInt8 {
-            sink_len: 4,
-            heavy_len: (cap / 2).max(32),
-            recent_len: (cap / 2).saturating_sub(4).max(32),
-        },
-        _ => KvCacheKind::PreallocFlash { capacity: cap },
-    };
-
-    let vocab = m135.config.vocab_size;
-    let stop_im_end = tok.im_end_id;
-    let stop_eos = tok.eos_id;
-    let sampling = if temperature <= 1e-4 {
-        SamplingConfig::greedy()
-    } else {
-        SamplingConfig {
-            temperature,
-            top_k: 40,
-            top_p: 0.9,
-            repetition_penalty: 1.12,
-            seed: (Instant::now().elapsed().as_nanos() as u64) ^ 0x517cc1b727220a95,
-        }
-    };
-
-    let t0 = Instant::now();
-    let (generated, vram_bytes, escalated, first_margin) = no_grad(|| -> Result<(Vec<u32>, usize, bool, f32)> {
-        let mut cache135 = m135.new_smart_cache(kind, 1, device);
-        let logits135 = m135.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache135)?;
-        let last135 = logits135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
-        let (margin, _, _, _) = logit_stats(&last135[..vocab]);
-
-        let mut sampler = NucleusSampler::new(sampling);
-        let mut hist = prompt_ids.clone();
-
-        if margin >= margin_threshold {
-            // FAST PATH: Stay on 135M (zero 360M compute!)
-            let mut next_tok = sampler.sample(&last135[..vocab], &hist);
-            let mut out = Vec::new();
-            for _ in 0..max_new {
-                if next_tok == stop_im_end || next_tok == stop_eos {
-                    break;
-                }
-                out.push(next_tok);
-                hist.push(next_tok);
-                if cache135.seq_len() + 1 >= max_ctx {
-                    break;
-                }
-                let step_logits = m135.forward_with_smart_cache(&[next_tok], 1, 1, &mut cache135)?.to_vec()?;
-                next_tok = sampler.sample(&step_logits[..vocab], &hist);
-            }
-            device.sync();
-            Ok((out, cache135.active_vram_bytes(), false, margin))
-        } else {
-            // ESCALATED PATH: Wake 360M!
-            drop(cache135);
-            let mut cache360 = m360.new_smart_cache(kind, 1, device);
-            let logits360 = m360.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache360)?;
-            let last360 = logits360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
-            let mut next_tok = sampler.sample(&last360[..vocab], &hist);
-            let mut out = Vec::new();
-            for _ in 0..max_new {
-                if next_tok == stop_im_end || next_tok == stop_eos {
-                    break;
-                }
-                out.push(next_tok);
-                hist.push(next_tok);
-                if cache360.seq_len() + 1 >= max_ctx {
-                    break;
-                }
-                let step_logits = m360.forward_with_smart_cache(&[next_tok], 1, 1, &mut cache360)?.to_vec()?;
-                next_tok = sampler.sample(&step_logits[..vocab], &hist);
-            }
-            device.sync();
-            Ok((out, cache360.active_vram_bytes(), true, margin))
-        }
-    })?;
-
-    let dt = t0.elapsed().as_secs_f32().max(1e-5);
-    let reply = tok.decode(&generated).trim().to_string();
-    let tps = generated.len().max(1) as f32 / dt;
-    Ok((reply, generated.len(), tps, vram_bytes, kind.label(), escalated, first_margin))
-}
-
-/// Normalize a user's math/algebra/word-problem/logic query cleanly for our `MathLogicBrain`.
 fn extract_math_query(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
-    // Formal logic queries (Boolean, syllogisms, transitivity, modus ponens/tollens)
     if lower.contains("logic:")
         || (lower.contains("if ") && lower.contains("then "))
         || (lower.contains("all ") && lower.contains(" are "))
@@ -388,7 +287,6 @@ fn extract_math_query(raw: &str) -> Option<String> {
     if !has_math_signal {
         return None;
     }
-    // Keep full natural-language word problems intact for MathLogicBrain (which trained on them + typos!)
     if lower.contains("how many") || lower.contains("left") || lower.contains("lfet")
         || lower.contains("remain") || lower.contains("total") || lower.contains("sells")
         || lower.contains("sles") || lower.contains("gives") || lower.contains("buys")
@@ -399,47 +297,56 @@ fn extract_math_query(raw: &str) -> Option<String> {
         .replace("solve ", "")
         .replace("find x: ", "")
         .replace("find x ", "")
-        .replace("if ", "")
-        .replace("what is x?", "")
-        .replace("equals", "=")
-        .replace(" ,", "")
-        .replace(',', "")
+        .replace("what is ", "")
+        .replace("calculate ", "")
+        .replace('?', "")
         .trim()
         .to_string();
-    let mut norm = String::new();
-    let chars: Vec<char> = cleaned.chars().collect();
-    for i in 0..chars.len() {
-        norm.push(chars[i]);
-        if i + 1 < chars.len() && chars[i].is_ascii_digit() && chars[i + 1] == 'x' {
-            norm.push('*');
-        }
-    }
-    Some(norm)
+    Some(cleaned)
 }
 
-fn generate_with_model(
-    model: &TransformerLM,
-    tok: &HfBpeTokenizer,
-    device: &Device,
-    system: &str,
-    history: &[(String, String)],
-    kv_name: &str,
-    temperature: f32,
-    max_new: usize,
-) -> Result<(String, usize, f32, usize, String)> {
-    let prompt = tok.format_chatml(system, history);
-    let mut prompt_ids = tok.encode(&prompt);
-    let max_ctx = model.config.max_seq_len;
-    if prompt_ids.len() >= max_ctx - 8 {
-        prompt_ids = prompt_ids[prompt_ids.len() - (max_ctx - 8)..].to_vec();
+fn logit_stats(row: &[f32]) -> (f32, f32, usize, f32) {
+    let mut max_v = f32::NEG_INFINITY;
+    let mut second_v = f32::NEG_INFINITY;
+    let mut best_id = 0usize;
+    for (i, &x) in row.iter().enumerate() {
+        if x > max_v {
+            second_v = max_v;
+            max_v = x;
+            best_id = i;
+        } else if x > second_v {
+            second_v = x;
+        }
     }
-    let cap = max_ctx;
-    let kind = match kv_name {
-        "concat" => KvCacheKind::Concat,
+    let lse = max_v + row.iter().map(|&x| (x - max_v).exp()).sum::<f32>().ln();
+    let margin = (max_v - second_v).max(0.0);
+    (margin, lse, best_id, max_v - lse)
+}
+
+fn fused_logprob_row(row_a: &[f32], row_b: &[f32], wa: f32, wb: f32, target_id: usize) -> (f32, usize, f32) {
+    let (_, lse_a, _, _) = logit_stats(row_a);
+    let (_, lse_b, _, _) = logit_stats(row_b);
+    let mut max_s = f32::NEG_INFINITY;
+    let mut best_id = 0usize;
+    let mut scores = Vec::with_capacity(row_a.len());
+    for i in 0..row_a.len() {
+        let s = wa * (row_a[i] - lse_a) + wb * (row_b[i] - lse_b);
+        if s > max_s {
+            max_s = s;
+            best_id = i;
+        }
+        scores.push(s);
+    }
+    let lse_z = max_s + scores.iter().map(|&s| (s - max_s).exp()).sum::<f32>().ln();
+    (scores[target_id] - lse_z, best_id, scores[best_id] - lse_z)
+}
+
+fn select_kv_kind(kv_name: &str, cap: usize) -> KvCacheKind {
+    match kv_name {
         "int8" => KvCacheKind::QuantizedInt8 { capacity: cap },
         "paged" => KvCacheKind::Paged {
             block_size: 16,
-            max_blocks: cap.div_ceil(16) + 1,
+            max_blocks: (cap + 15) / 16,
         },
         "sliding_sink" => KvCacheKind::SlidingSink {
             sink_len: 4,
@@ -451,13 +358,11 @@ fn generate_with_model(
             recent_len: (cap / 2).saturating_sub(4).max(32),
         },
         _ => KvCacheKind::PreallocFlash { capacity: cap },
-    };
+    }
+}
 
-    let vocab = model.config.vocab_size;
-    let stop_im_end = tok.im_end_id;
-    let stop_eos = tok.eos_id;
-
-    let sampling = if temperature <= 1e-4 {
+fn build_sampling(temperature: f32) -> SamplingConfig {
+    if temperature <= 1e-4 {
         SamplingConfig::greedy()
     } else {
         SamplingConfig {
@@ -467,49 +372,245 @@ fn generate_with_model(
             repetition_penalty: 1.12,
             seed: (Instant::now().elapsed().as_nanos() as u64) ^ 0x517cc1b727220a95,
         }
-    };
+    }
+}
+
+struct PreparedTurn {
+    system: String,
+    history: Vec<(String, String)>,
+    focus_pages: Vec<usize>,
+    focus_compression: Option<(usize, usize)>,
+    math_answer: Option<String>,
+    math_steps: Option<String>,
+    math_loops: Option<usize>,
+    math_conf: Option<f32>,
+}
+
+fn prepare_turn(state: &AppState, models: &LoadedModels, req: &ChatReq) -> PreparedTurn {
+    let last_user = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let mut history: Vec<(String, String)> = req
+        .messages
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+
+    let mut focus_pages = Vec::new();
+    let mut focus_compression = None;
+    if (req.mode == "brain" || req.mode == "moe") && last_user.len() > 800 {
+        let doc_ids = models.smol_tok.encode(last_user);
+        if doc_ids.len() > 220 {
+            let mut focus = AgentFocusOrchestrator::new(64, 2);
+            focus.ingest_document(&models.smol_tok, &doc_ids);
+            let tail_q = &last_user[last_user.len().saturating_sub(180)..];
+            let (pages, fovea_ids) = focus.move_focus(&models.smol_tok, tail_q);
+            let focused_text = format!(
+                "Focused context excerpt:\n{}\n\nQuestion:\n{}",
+                models.smol_tok.decode(&fovea_ids),
+                tail_q
+            );
+            if let Some(m) = history.iter_mut().rev().find(|(r, _)| r == "user") {
+                m.1 = focused_text;
+            }
+            focus_pages = pages;
+            focus_compression = Some((doc_ids.len(), fovea_ids.len()));
+        }
+    }
+
+    let mut system = "You are a helpful, concise, accurate AI assistant running in pure Rust on an NVIDIA GTX 1060 GPU.".to_string();
+    let mut math_answer = None;
+    let mut math_steps = None;
+    let mut math_loops = None;
+    let mut math_conf = None;
+
+    if req.mode == "brain" || req.mode == "moe" {
+        if let Some(eq) = extract_math_query(last_user) {
+            let awake_arc = state.awake.read().ok().and_then(|g| g.clone());
+            if let Some(awake_mtx) = awake_arc {
+                if let Ok(guard) = awake_mtx.lock() {
+                    if let Ok((ans, conf, loops, raw_sp, _)) = guard.brain.solve_with_focus(&eq) {
+                        if conf >= 0.45 {
+                            let ans_str = format_class_answer(ans);
+                            let sp = humanize_scratchpad(&raw_sp);
+                            system.push_str(&format!(
+                                " The verified answer to `{eq}` is `{ans_str}` ({sp}). State `{ans_str}` clearly in one concise sentence."
+                            ));
+                            math_answer = Some(ans_str);
+                            math_steps = Some(sp);
+                            math_loops = Some(loops);
+                            math_conf = Some(conf);
+                            state.math_offloads.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    PreparedTurn {
+        system,
+        history,
+        focus_pages,
+        focus_compression,
+        math_answer,
+        math_steps,
+        math_loops,
+        math_conf,
+    }
+}
+
+struct StreamMeta {
+    route: String,
+    margin: Option<f32>,
+    tokens: usize,
+    tok_per_sec: f32,
+    vram_bytes: usize,
+    kv_cache: String,
+    ttft_ms: u64,
+    total_ms: u64,
+    full_reply: String,
+}
+
+fn run_generation_streaming<FRoute, FTok>(
+    state: &AppState,
+    models: &LoadedModels,
+    req: &ChatReq,
+    prep: &PreparedTurn,
+    mut on_route: FRoute,
+    mut on_token: FTok,
+) -> Result<StreamMeta>
+where
+    FRoute: FnMut(&str, Option<f32>),
+    FTok: FnMut(&str),
+{
+    let max_new = req.max_tokens.clamp(1, 256);
+    let prompt_text = models.smol_tok.format_chatml(&prep.system, &prep.history);
+    let mut prompt_ids = models.smol_tok.encode(&prompt_text);
+    let max_ctx = models.smol_model.config.max_seq_len.min(models.smol360_model.config.max_seq_len);
+    if prompt_ids.len() + max_new + 4 > max_ctx {
+        let keep = max_ctx.saturating_sub(max_new + 8).max(32);
+        let start = prompt_ids.len().saturating_sub(keep);
+        prompt_ids = prompt_ids[start..].to_vec();
+    }
+    let cap = (prompt_ids.len() + max_new + 4).min(max_ctx);
+    let kind = select_kv_kind(&req.kv_cache, cap);
+    let vocab = models.smol_model.config.vocab_size;
+    let stop_im_end = models.smol_tok.im_end_id;
+    let stop_eos = models.smol_tok.eos_id;
+    let mut sampler = NucleusSampler::new(build_sampling(req.temperature));
 
     let t0 = Instant::now();
+    let mut ttft_ms = 0u64;
+    let mut route_name = String::new();
+    let mut margin_out: Option<f32> = None;
+
     let (generated, vram_bytes) = no_grad(|| -> Result<(Vec<u32>, usize)> {
-        let mut cache = model.new_smart_cache(kind, 1, device);
-        let logits = model.forward_with_smart_cache(
-            &prompt_ids,
-            1,
-            prompt_ids.len(),
-            &mut cache,
-        )?;
-        let last = logits.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
-        let mut sampler = NucleusSampler::new(sampling);
         let mut hist = prompt_ids.clone();
-        let mut next_tok = sampler.sample(&last[..vocab], &hist);
+        let (use_360, mut cache, mut next_tok) = if req.mode == "brain" || req.mode == "moe" {
+            let mut c135 = models.smol_model.new_smart_cache(kind, 1, &state.device);
+            let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
+            let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+            let (margin, _, _, _) = logit_stats(&last135[..vocab]);
+            margin_out = Some(margin);
+
+            if margin >= 2.2 {
+                route_name = "fast_135m".into();
+                state.sparse_chat_fast.fetch_add(1, Ordering::Relaxed);
+                on_route(&route_name, Some(margin));
+                let tok = sampler.sample(&last135[..vocab], &hist);
+                (false, c135, tok)
+            } else {
+                drop(c135);
+                route_name = "escalated_360m".into();
+                state.sparse_chat_escalated.fetch_add(1, Ordering::Relaxed);
+                on_route(&route_name, Some(margin));
+                let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+                let l360 = models.smol360_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c360)?;
+                let last360 = l360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+                let tok = sampler.sample(&last360[..vocab], &hist);
+                (true, c360, tok)
+            }
+        } else if req.mode == "smollm2" {
+            route_name = "standalone_135m".into();
+            on_route(&route_name, None);
+            let mut c135 = models.smol_model.new_smart_cache(kind, 1, &state.device);
+            let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
+            let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+            let tok = sampler.sample(&last135[..vocab], &hist);
+            (false, c135, tok)
+        } else {
+            route_name = "standalone_360m".into();
+            on_route(&route_name, None);
+            let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+            let l360 = models.smol360_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c360)?;
+            let last360 = l360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+            let tok = sampler.sample(&last360[..vocab], &hist);
+            (true, c360, tok)
+        };
+
+        let active_model = if use_360 { &models.smol360_model } else { &models.smol_model };
         let mut out = Vec::new();
-        for _ in 0..max_new {
+        let mut decoded_so_far = String::new();
+
+        for step_i in 0..max_new {
             if next_tok == stop_im_end || next_tok == stop_eos {
                 break;
             }
+            if step_i == 0 {
+                ttft_ms = t0.elapsed().as_millis() as u64;
+            }
             out.push(next_tok);
             hist.push(next_tok);
+            let full_now = models.smol_tok.decode(&out);
+            if full_now.len() > decoded_so_far.len() {
+                if let Some(delta) = full_now.get(decoded_so_far.len()..) {
+                    if !delta.is_empty() {
+                        on_token(delta);
+                    }
+                }
+                decoded_so_far = full_now;
+            }
             if cache.seq_len() + 1 >= max_ctx {
                 break;
             }
-            let step_logits = model
+            let step_logits = active_model
                 .forward_with_smart_cache(&[next_tok], 1, 1, &mut cache)?
                 .to_vec()?;
             next_tok = sampler.sample(&step_logits[..vocab], &hist);
         }
-        device.sync();
+        state.device.sync();
         Ok((out, cache.active_vram_bytes()))
     })?;
 
+    let total_ms = t0.elapsed().as_millis() as u64;
     let dt = t0.elapsed().as_secs_f32().max(1e-5);
-    let reply = tok.decode(&generated).trim().to_string();
     let tps = generated.len().max(1) as f32 / dt;
-    Ok((reply, generated.len(), tps, vram_bytes, kind.label()))
+    let full_reply = models.smol_tok.decode(&generated).trim().to_string();
+
+    state.tokens_generated.fetch_add(generated.len(), Ordering::Relaxed);
+    state.last_tps_x10.store((tps * 10.0) as u64, Ordering::Relaxed);
+
+    Ok(StreamMeta {
+        route: route_name,
+        margin: margin_out,
+        tokens: generated.len(),
+        tok_per_sec: tps,
+        vram_bytes,
+        kv_cache: kind.label(),
+        ttft_ms,
+        total_ms,
+        full_reply,
+    })
 }
 
 fn send_resp(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes())?;
@@ -517,52 +618,221 @@ fn send_resp(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> 
     stream.flush()
 }
 
-pub fn run_unified_server(addr: &str, state: Arc<UnifiedServer>, awake_bg_secs: u64) -> Result<()> {
-    // Background Continuous "Awake-TTT" Self-Improvement Thread (runs while serving!):
-    // Continuously runs (1) GRPO-RL Algebra online learning AND (2) Free-Teacher Plato's Key Student alignment!
-    if awake_bg_secs > 0 {
-        let st_bg = Arc::clone(&state);
+fn send_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+    stream.write_all(hdr.as_bytes())?;
+    stream.flush()
+}
+
+fn send_sse_event(stream: &mut TcpStream, event: &str, data: &serde_json::Value) -> std::io::Result<()> {
+    let line = format!("event: {event}\ndata: {}\n\n", data);
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn resolve_static_asset(web_dir: &Path, req_path: &str) -> Option<PathBuf> {
+    let rel = req_path.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    let candidate = Path::new(rel);
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return None;
+        }
+    }
+    let full = web_dir.join(candidate);
+    if full.is_file() {
+        Some(full)
+    } else {
+        None
+    }
+}
+
+/// Start the production backend + frontend server immediately (<50 ms bind),
+/// bootstrapping models, Plato's Key, and Math Cortex asynchronously in the background.
+pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
+    let web_dir = if cfg.web_dir.join("index.html").is_file() {
+        cfg.web_dir.clone()
+    } else if Path::new("apps/web/index.html").is_file() {
+        PathBuf::from("apps/web")
+    } else if Path::new("crates/ce-wasm/web/index.html").is_file() {
+        PathBuf::from("crates/ce-wasm/web")
+    } else {
+        cfg.web_dir.clone()
+    };
+
+    let state = Arc::new(AppState {
+        device,
+        web_dir: web_dir.clone(),
+        started_at: Instant::now(),
+        boot: RwLock::new(BootStatus {
+            phase: "loading_models".into(),
+            progress_pct: 5,
+            detail: "Loading SmolLM2-360M and SmolLM2-135M weights onto GPU...".into(),
+            models_ready: false,
+            plato_ready: false,
+            math_ready: false,
+            error: None,
+        }),
+        models: RwLock::new(None),
+        plato: RwLock::new(None),
+        awake: RwLock::new(None),
+        plato_report_cache: RwLock::new(None),
+        awake_status_cache: RwLock::new(None),
+        gpu_lock: Mutex::new(()),
+        requests_served: AtomicUsize::new(0),
+        tokens_generated: AtomicUsize::new(0),
+        sparse_total_evals: AtomicUsize::new(0),
+        sparse_escalated_evals: AtomicUsize::new(0),
+        sparse_chat_fast: AtomicUsize::new(0),
+        sparse_chat_escalated: AtomicUsize::new(0),
+        math_offloads: AtomicUsize::new(0),
+        last_tps_x10: AtomicU64::new(0),
+    });
+
+    // 1. Bind HTTP listener IMMEDIATELY (<50 ms) so the frontend and /api/health respond at once!
+    let listener = TcpListener::bind(&cfg.addr)?;
+    println!("========================================================================");
+    println!("  ce-lab Production Backend + Frontend Ready on http://{}", cfg.addr);
+    println!("  Device   : {}", state.device.name());
+    println!("  Frontend : {}", web_dir.display());
+    println!("  Status   : HTTP live immediately; models + Plato + Math booting in background");
+    println!("========================================================================");
+
+    // 2. Background asynchronous bootstrap thread
+    {
+        let st = Arc::clone(&state);
+        let t1_dir = cfg.t1_dir.clone();
+        let model_dir = cfg.model_dir.clone();
+        let plato_steps = cfg.plato_steps;
+        let sft_steps = cfg.sft_steps;
+        let rl_steps = cfg.rl_steps;
+        let awake_secs = cfg.awake_secs;
+
         std::thread::spawn(move || {
-            let mut bg_rng = Rng::seed_from_u64(0x9E3779B97F4A7C15);
-            loop {
-                std::thread::sleep(Duration::from_secs(awake_bg_secs));
-                if let Ok(mut guard) = st_bg.awake.try_lock() {
-                    let _ = guard.step_awake(&st_bg.device, 2);
+            let boot_res = (|| -> Result<()> {
+                let t0 = Instant::now();
+                let loaded = {
+                    let _g = st.gpu_lock.lock().unwrap();
+                    println!("[Boot 1/3] Loading SmolLM2-360M-Instruct from {}...", t1_dir.display());
+                    let (smol360_vm, smol360_model, _) = load_hf_llama_model(&t1_dir, 512, &st.device)?;
+                    st.set_boot("loading_models", 28, "Loaded SmolLM2-360M; loading SmolLM2-135M...", false, false, false, None);
+                    println!("[Boot 1/3] Loading SmolLM2-135M-Instruct from {}...", model_dir.display());
+                    let (smol_vm, smol_model, _) = load_hf_llama_model(&model_dir, 512, &st.device)?;
+                    let smol_tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
+                    println!(
+                        "[Boot 1/3] Models live ({:.1}M + {:.1}M params) in {:.1}s — chat is now ready!",
+                        smol360_vm.num_params() as f64 / 1e6,
+                        smol_vm.num_params() as f64 / 1e6,
+                        t0.elapsed().as_secs_f32()
+                    );
+                    Arc::new(LoadedModels {
+                        smol360_vm,
+                        smol360_model,
+                        smol_vm,
+                        smol_model,
+                        smol_tok,
+                    })
+                };
+
+                *st.models.write().unwrap() = Some(Arc::clone(&loaded));
+                st.set_boot("calibrating_plato", 50, "Chat ready. Calibrating Plato's Key (360M <-> 135M) and aligning student...", true, false, false, None);
+
+                let plato = {
+                    let _g = st.gpu_lock.lock().unwrap();
+                    PlatonicMoESystem::bootstrap_and_train(
+                        &loaded.smol360_model,
+                        &loaded.smol_model,
+                        &loaded.smol_tok,
+                        &st.device,
+                        plato_steps,
+                    )?
+                };
+                *st.plato_report_cache.write().unwrap() = Some(plato.report.clone());
+                *st.plato.write().unwrap() = Some(Arc::new(Mutex::new(plato)));
+                st.set_boot("training_math", 75, "Plato's Key active. Training Carry-Chain Math & Logic Cortex...", true, true, false, None);
+
+                let awake_engine = {
+                    let _g = st.gpu_lock.lock().unwrap();
+                    let (alg_vm, alg_brain, _s1, s2) = train_and_bench_algebra_rl(&st.device, sft_steps, rl_steps)?;
+                    let alg_opt = AdamW::new(alg_vm.params(), AdamWConfig::default());
+                    AwakeEngine {
+                        brain: alg_brain,
+                        vm: alg_vm,
+                        opt: alg_opt,
+                        rng: Rng::seed_from_u64(20261207),
+                        replay_mistakes: Vec::new(),
+                        awake_steps: sft_steps + rl_steps,
+                        rollouts_verified: rl_steps * 32 * 6,
+                        alice_local_syncs: 0,
+                        outer_weights: Vec::new(),
+                        outer_mom: Vec::new(),
+                        latest_scores: s2,
+                        last_update: Instant::now(),
+                    }
+                };
+                *st.awake_status_cache.write().unwrap() = Some(awake_engine.status());
+                *st.awake.write().unwrap() = Some(Arc::new(Mutex::new(awake_engine)));
+                st.set_boot("ready", 100, "All cortices online: Sparse Platonic-MoE + Plato's Key + Carry-Chain Math/Logic.", true, true, true, None);
+                println!("[Boot 3/3] Full cognitive stack READY in {:.1}s!", t0.elapsed().as_secs_f32());
+
+                // 3. Background Awake-TTT loop (only runs when GPU is idle via try_lock!)
+                if awake_secs > 0 {
+                    let mut bg_rng = Rng::seed_from_u64(0x9E3779B97F4A7C15);
+                    loop {
+                        std::thread::sleep(Duration::from_secs(awake_secs));
+                        if let Ok(_gpu) = st.gpu_lock.try_lock() {
+                            if let Some(awake_mtx) = st.awake.read().ok().and_then(|g| g.clone()) {
+                                if let Ok(mut guard) = awake_mtx.try_lock() {
+                                    if let Ok(status) = guard.step_awake(&st.device, 2) {
+                                        *st.awake_status_cache.write().unwrap() = Some(status);
+                                    }
+                                }
+                            }
+                            if let Some(plato_mtx) = st.plato.read().ok().and_then(|g| g.clone()) {
+                                if let Ok(mut pguard) = plato_mtx.try_lock() {
+                                    let _ = pguard.awake_plato_step(&st.device, &mut bg_rng, 4);
+                                    *st.plato_report_cache.write().unwrap() = Some(pguard.report.clone());
+                                }
+                            }
+                        }
+                    }
                 }
-                if let Ok(mut pguard) = st_bg.plato.try_lock() {
-                    let _ = pguard.awake_plato_step(&st_bg.device, &mut bg_rng, 4);
-                }
+                Ok(())
+            })();
+            if let Err(e) = boot_res {
+                eprintln!("[Boot ERROR] {e}");
+                st.set_boot("error", 0, "Bootstrap failed", false, false, false, Some(format!("{e}")));
             }
         });
     }
 
-    let listener = TcpListener::bind(addr)?;
-    let awake_acc = state.awake.lock().unwrap().latest_scores.total_acc;
-    let prep = state.plato.lock().unwrap().report.clone();
-    println!("========================================================================");
-    println!("  ce-lab Unified Platonic-MoE + Awake-TTT GPU Server Ready on http://{addr}");
-    println!("  Device     : {}", state.device.name());
-    println!("  Teacher 1  : SmolLM2-360M-Instruct ({} params, FREE LOCAL)", state.smol360_vm.num_params());
-    println!("  Teacher 2  : SmolLM2-135M-Instruct ({} params, FREE LOCAL)", state.smol_vm.num_params());
-    println!("  Student    : {} | Plato Cos: {:.3} -> {:.3} (360M<->135M Cos={:.3})",
-        prep.student_name, prep.student_before_cos, prep.student_after_cos, prep.t1_to_t2_unseen_cos);
-    println!("  Math-RL    : Looped AlgebraBrain (GRPO-RL + Awake-TTT | Unseen Acc: {:.1}%)", awake_acc);
-    println!("  Modes      : brain | moe | smollm2-360m | smollm2 | math-rl");
-    println!("========================================================================");
-
+    // 4. Multi-threaded HTTP accept loop with strict socket read/write timeouts
     for stream in listener.incoming().flatten() {
         let st = Arc::clone(&state);
         std::thread::spawn(move || {
             let mut s = stream;
             let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-            let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(120)));
             let _ = handle_req(&mut s, &st);
         });
     }
     Ok(())
 }
 
-fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<()> {
+fn handle_req(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
@@ -586,6 +856,9 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             }
         }
     }
+    if clen > 4 * 1024 * 1024 {
+        return send_resp(stream, "413 Payload Too Large", "application/json", b"{\"error\":\"payload too large\"}");
+    }
     let mut body = vec![0u8; clen];
     if clen > 0 {
         reader.read_exact(&mut body)?;
@@ -597,40 +870,106 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             stream.write_all(hdr.as_bytes())?;
             stream.flush()
         }
-        ("GET", "/") => {
-            let idx = state.web_dir.join("index.html");
-            let html = std::fs::read(&idx).unwrap_or_else(|_| b"<h1>ce-lab SmolLM2-135M + Math-RL</h1>".to_vec());
-            send_resp(stream, "200 OK", "text/html; charset=utf-8", &html)
+        ("GET", "/api/health") => {
+            let boot = state.boot.read().unwrap().clone();
+            let v = serde_json::json!({
+                "ok": boot.phase != "error",
+                "ready": boot.models_ready,
+                "phase": boot.phase,
+                "progress_pct": boot.progress_pct,
+                "detail": boot.detail,
+                "models_ready": boot.models_ready,
+                "plato_ready": boot.plato_ready,
+                "math_ready": boot.math_ready,
+                "error": boot.error,
+                "uptime_secs": state.started_at.elapsed().as_secs(),
+                "device": state.device.name(),
+            });
+            send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&v).unwrap())
         }
         ("GET", "/api/info") => {
-            let awake_acc = state.awake.lock().unwrap().latest_scores.total_acc;
-            let awake_steps = state.awake.lock().unwrap().awake_steps;
-            let prep = state.plato.lock().unwrap().report.clone();
-            let total_params = state.smol360_vm.num_params()
-                + state.smol_vm.num_params()
-                + state.plato.lock().unwrap().student_vm.num_params();
-            let cfg = &state.smol360_model.config;
+            let boot = state.boot.read().unwrap().clone();
+            let models_opt = state.models.read().unwrap().clone();
+            let plato_rep = state.plato_report_cache.read().unwrap().clone();
+            let awake_st = state.awake_status_cache.read().unwrap().clone();
+
+            let (params, vocab, d_model, n_layers, n_heads, n_kv_heads) = if let Some(ref m) = models_opt {
+                let c = &m.smol360_model.config;
+                let student_p = if boot.plato_ready { 3_190_000 } else { 0 };
+                (
+                    m.smol360_vm.num_params() + m.smol_vm.num_params() + student_p,
+                    c.vocab_size,
+                    c.d_model,
+                    c.n_layers,
+                    c.n_heads,
+                    c.n_kv_heads,
+                )
+            } else {
+                (0, 49152, 960, 32, 15, 5)
+            };
+
             let info = InfoResp {
                 device: state.device.name(),
-                params: total_params,
-                vocab_size: cfg.vocab_size,
-                d_model: cfg.d_model,
-                n_layers: cfg.n_layers,
-                n_heads: cfg.n_heads,
-                n_kv_heads: cfg.n_kv_heads,
-                steps: awake_steps,
+                params,
+                vocab_size: vocab,
+                d_model,
+                n_layers,
+                n_heads,
+                n_kv_heads,
+                steps: awake_st.as_ref().map(|a| a.awake_steps_completed).unwrap_or(0),
                 final_loss: 0.0,
-                model_name: "Platonic-MoE (SmolLM2-360M + SmolLM2-135M + PlatoStudent + AlgebraBrain)".into(),
+                model_name: "Sparse Platonic-MoE (SmolLM2-360M + SmolLM2-135M + PlatoStudent + MathLogicCortex)".into(),
                 modes: vec!["brain".into(), "moe".into(), "smollm2-360m".into(), "smollm2".into(), "math-rl".into()],
-                awake_unseen_algebra_acc: awake_acc,
-                plato_student_cos: prep.student_after_cos,
-                plato_t1_t2_cos: prep.t1_to_t2_unseen_cos,
+                awake_unseen_algebra_acc: awake_st.as_ref().map(|a| a.latest_unseen_algebra_acc).unwrap_or(0.0),
+                plato_student_cos: plato_rep.as_ref().map(|p| p.student_after_cos).unwrap_or(0.0),
+                plato_t1_t2_cos: plato_rep.as_ref().map(|p| p.t1_to_t2_unseen_cos).unwrap_or(0.0),
+                boot,
+                uptime_secs: state.started_at.elapsed().as_secs(),
+                requests_served: state.requests_served.load(Ordering::Relaxed),
+                tokens_generated: state.tokens_generated.load(Ordering::Relaxed),
+                sparse_fast_135m: state.sparse_chat_fast.load(Ordering::Relaxed),
+                sparse_escalated_360m: state.sparse_chat_escalated.load(Ordering::Relaxed),
+                math_offloads: state.math_offloads.load(Ordering::Relaxed),
+                last_tok_per_sec: state.last_tps_x10.load(Ordering::Relaxed) as f32 / 10.0,
             };
             send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&info).unwrap())
         }
         ("GET", "/api/plato") => {
-            let prep = state.plato.lock().unwrap().report.clone();
-            send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&prep).unwrap())
+            if let Some(rep) = state.plato_report_cache.read().unwrap().clone() {
+                send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&rep).unwrap())
+            } else {
+                send_resp(stream, "202 Accepted", "application/json", b"{\"status\":\"calibrating\",\"platonic_aligned\":false}")
+            }
+        }
+        ("GET", "/api/awake") => {
+            if let Some(st) = state.awake_status_cache.read().unwrap().clone() {
+                send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&st).unwrap())
+            } else {
+                send_resp(stream, "202 Accepted", "application/json", b"{\"status\":\"initializing\"}")
+            }
+        }
+        ("POST", "/api/awake/step") => {
+            let awake_opt = state.awake.read().unwrap().clone();
+            let plato_opt = state.plato.read().unwrap().clone();
+            let Some(awake_mtx) = awake_opt else {
+                return send_resp(stream, "503 Service Unavailable", "application/json", b"{\"error\":\"Math cortex still initializing\"}");
+            };
+            let _gpu = state.gpu_lock.lock().unwrap();
+            let res = awake_mtx.lock().unwrap().step_awake(&state.device, 4);
+            if let Some(plato_mtx) = plato_opt {
+                let mut rng = Rng::seed_from_u64(Instant::now().elapsed().as_nanos() as u64 ^ 0xA5A5A5A5);
+                if let Ok(mut pg) = plato_mtx.lock() {
+                    let _ = pg.awake_plato_step(&state.device, &mut rng, 6);
+                    *state.plato_report_cache.write().unwrap() = Some(pg.report.clone());
+                }
+            }
+            match res {
+                Ok(st) => {
+                    *state.awake_status_cache.write().unwrap() = Some(st.clone());
+                    send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&st).unwrap())
+                }
+                Err(e) => send_resp(stream, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{e}\"}}").as_bytes()),
+            }
         }
         ("GET", "/api/sparse") => {
             let tot = state.sparse_total_evals.load(Ordering::Relaxed);
@@ -640,7 +979,10 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                 "total": tot,
                 "escalated_to_360m": esc,
                 "fast_135m": tot.saturating_sub(esc),
-                "escalation_pct": pct
+                "escalation_pct": pct,
+                "chat_fast_135m": state.sparse_chat_fast.load(Ordering::Relaxed),
+                "chat_escalated_360m": state.sparse_chat_escalated.load(Ordering::Relaxed),
+                "math_offloads": state.math_offloads.load(Ordering::Relaxed)
             });
             send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&v).unwrap())
         }
@@ -649,44 +991,201 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             state.sparse_escalated_evals.store(0, Ordering::Relaxed);
             send_resp(stream, "200 OK", "application/json", b"{\"ok\":true}")
         }
-        ("GET", "/api/awake") => {
-            let st = state.awake.lock().unwrap().status();
-            send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&st).unwrap())
-        }
-        ("POST", "/api/awake/step") => {
-            let res = state.awake.lock().unwrap().step_awake(&state.device, 4);
-            let mut rng = Rng::seed_from_u64(Instant::now().elapsed().as_nanos() as u64 ^ 0xA5A5A5A5);
-            let _ = state.plato.lock().unwrap().awake_plato_step(&state.device, &mut rng, 8);
+        ("POST", "/api/chat/stream") => {
+            let Ok(req) = serde_json::from_slice::<ChatReq>(&body) else {
+                return send_resp(stream, "400 Bad Request", "application/json", b"{\"error\":\"invalid json\"}");
+            };
+            let Some(models) = state.models.read().unwrap().clone() else {
+                return send_resp(stream, "503 Service Unavailable", "application/json", b"{\"error\":\"Models are still loading onto GPU\"}");
+            };
+            state.requests_served.fetch_add(1, Ordering::Relaxed);
+
+            if req.mode == "math-rl" {
+                let awake_opt = state.awake.read().unwrap().clone();
+                let Some(awake_mtx) = awake_opt else {
+                    return send_resp(stream, "503 Service Unavailable", "application/json", b"{\"error\":\"Math cortex is still training\"}");
+                };
+                send_sse_headers(stream)?;
+                let last_user = req.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or("");
+                let norm = extract_math_query(last_user).unwrap_or_else(|| last_user.to_string());
+                let t0 = Instant::now();
+                let pred = {
+                    let _gpu = state.gpu_lock.lock().unwrap();
+                    awake_mtx.lock().unwrap().brain.solve_with_focus(&norm)
+                };
+                match pred {
+                    Ok((ans, conf, loops, raw_sp, _)) => {
+                        let dt = t0.elapsed().as_secs_f32().max(1e-5);
+                        let ans_str = format_class_answer(ans);
+                        let sp = humanize_scratchpad(&raw_sp);
+                        let _ = send_sse_event(stream, "route", &serde_json::json!({
+                            "route": "math_cortex",
+                            "math_answer": ans_str,
+                            "math_steps": sp,
+                            "math_loops": loops,
+                            "math_conf": conf,
+                        }));
+                        let text = format!("{ans_str}\n\nReasoning trace ({loops}/4 focus loops): {sp} (confidence {:.1}%)", conf * 100.0);
+                        let _ = send_sse_event(stream, "token", &serde_json::json!({ "text": text }));
+                        let _ = send_sse_event(stream, "done", &serde_json::json!({
+                            "tokens": raw_sp.len().max(1),
+                            "tok_per_sec": raw_sp.len().max(1) as f32 / dt,
+                            "vram_bytes": 0,
+                            "kv_cache": "Looped Carry-Chain",
+                            "route": "math_cortex",
+                            "ttft_ms": t0.elapsed().as_millis() as u64,
+                            "total_ms": t0.elapsed().as_millis() as u64,
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = send_sse_event(stream, "error", &serde_json::json!({ "error": format!("{e}") }));
+                    }
+                }
+                return Ok(());
+            }
+
+            send_sse_headers(stream)?;
+            let _gpu = state.gpu_lock.lock().unwrap();
+            let prep = prepare_turn(state, &models, &req);
+            let stream_ref = std::cell::RefCell::new(stream);
+            let res = run_generation_streaming(
+                state,
+                &models,
+                &req,
+                &prep,
+                |route, margin| {
+                    let payload = serde_json::json!({
+                        "route": route,
+                        "margin": margin,
+                        "math_answer": prep.math_answer,
+                        "math_steps": prep.math_steps,
+                        "math_loops": prep.math_loops,
+                        "math_conf": prep.math_conf,
+                        "focus_pages": prep.focus_pages,
+                        "focus_compression": prep.focus_compression,
+                    });
+                    let _ = send_sse_event(*stream_ref.borrow_mut(), "route", &payload);
+                },
+                |tok_text| {
+                    let _ = send_sse_event(*stream_ref.borrow_mut(), "token", &serde_json::json!({ "text": tok_text }));
+                },
+            );
             match res {
-                Ok(st) => send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&st).unwrap()),
+                Ok(meta) => {
+                    let _ = send_sse_event(*stream_ref.borrow_mut(), "done", &serde_json::json!({
+                        "tokens": meta.tokens,
+                        "tok_per_sec": meta.tok_per_sec,
+                        "vram_bytes": meta.vram_bytes,
+                        "kv_cache": meta.kv_cache,
+                        "route": meta.route,
+                        "margin": meta.margin,
+                        "ttft_ms": meta.ttft_ms,
+                        "total_ms": meta.total_ms,
+                    }));
+                }
+                Err(e) => {
+                    let _ = send_sse_event(*stream_ref.borrow_mut(), "error", &serde_json::json!({ "error": format!("{e}") }));
+                }
+            }
+            Ok(())
+        }
+        ("POST", "/api/chat") => {
+            let Ok(req) = serde_json::from_slice::<ChatReq>(&body) else {
+                return send_resp(stream, "400 Bad Request", "application/json", b"{\"error\":\"invalid json\"}");
+            };
+            let Some(models) = state.models.read().unwrap().clone() else {
+                return send_resp(stream, "503 Service Unavailable", "application/json", b"{\"error\":\"Models are still loading onto GPU\"}");
+            };
+            state.requests_served.fetch_add(1, Ordering::Relaxed);
+
+            if req.mode == "math-rl" {
+                let awake_opt = state.awake.read().unwrap().clone();
+                let Some(awake_mtx) = awake_opt else {
+                    return send_resp(stream, "503 Service Unavailable", "application/json", b"{\"error\":\"Math cortex still training\"}");
+                };
+                let last_user = req.messages.iter().rev().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or("");
+                let norm = extract_math_query(last_user).unwrap_or_else(|| last_user.to_string());
+                let t0 = Instant::now();
+                let pred = {
+                    let _gpu = state.gpu_lock.lock().unwrap();
+                    awake_mtx.lock().unwrap().brain.solve_with_focus(&norm)
+                };
+                match pred {
+                    Ok((ans, conf, loops, raw_sp, _)) => {
+                        let dt = t0.elapsed().as_secs_f32().max(1e-5);
+                        let ans_str = format_class_answer(ans);
+                        let sp = humanize_scratchpad(&raw_sp);
+                        let resp = ChatResp {
+                            reply: format!("MathLogicSeqBrain ({loops}/4 loops | {sp}): {ans_str} (confidence {:.1}%)", conf * 100.0),
+                            tokens: raw_sp.len().max(1),
+                            tok_per_sec: raw_sp.len().max(1) as f32 / dt,
+                            vram_bytes: 0,
+                            kv_cache: "Looped Carry-Chain".into(),
+                            device: state.device.name(),
+                            mode: "math-rl".into(),
+                            route: "math_cortex".into(),
+                            ttft_ms: t0.elapsed().as_millis() as u64,
+                        };
+                        return send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap());
+                    }
+                    Err(e) => return send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes()),
+                }
+            }
+
+            let _gpu = state.gpu_lock.lock().unwrap();
+            let prep = prepare_turn(state, &models, &req);
+            match run_generation_streaming(state, &models, &req, &prep, |_, _| {}, |_| {}) {
+                Ok(meta) => {
+                    let mut reply = meta.full_reply;
+                    if let Some(ref ans) = prep.math_answer {
+                        if !reply.contains(ans.as_str()) {
+                            let sp = prep.math_steps.as_deref().unwrap_or("");
+                            reply = format!("{ans} ({sp})\n{reply}");
+                        }
+                    }
+                    let resp = ChatResp {
+                        reply,
+                        tokens: meta.tokens,
+                        tok_per_sec: meta.tok_per_sec,
+                        vram_bytes: meta.vram_bytes,
+                        kv_cache: meta.kv_cache,
+                        device: state.device.name(),
+                        mode: req.mode,
+                        route: meta.route,
+                        ttft_ms: meta.ttft_ms,
+                    };
+                    send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap())
+                }
                 Err(e) => send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes()),
             }
         }
         ("POST", "/v1/completions") => {
-            // OpenAI-compatible `/v1/completions` endpoint (with `echo` + `logprobs`) so external
-            // EleutherAI `lm-evaluation-harness` (`lm_eval`) can grade our pure-Rust GPU engine directly!
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
                 return send_resp(stream, "400 Bad Request", "application/json", b"{\"error\":\"bad json\"}");
             };
+            let Some(models) = state.models.read().unwrap().clone() else {
+                return send_resp(stream, "503 Service Unavailable", "application/json", b"{\"error\":\"Models still loading\"}");
+            };
+            let _gpu = state.gpu_lock.lock().unwrap();
             let model_name = v["model"].as_str().unwrap_or("smollm2-135m");
             let kv_name = v["kv_cache"].as_str().unwrap_or("int8");
             let max_tokens = v["max_tokens"].as_u64().unwrap_or(16) as usize;
             let echo = v["echo"].as_bool().unwrap_or(false);
-            // Accept either string prompts or token-ID arrays (lm_eval sends both!)
+
             let prompt_ids_list: Vec<(String, Vec<u32>)> = if let Some(s) = v["prompt"].as_str() {
-                vec![(s.to_string(), state.smol_tok.encode(s))]
+                vec![(s.to_string(), models.smol_tok.encode(s))]
             } else if let Some(arr) = v["prompt"].as_array() {
                 if arr.first().map(|x| x.is_u64()).unwrap_or(false) {
                     let ids: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
-                    vec![(state.smol_tok.decode(&ids), ids)]
+                    vec![(models.smol_tok.decode(&ids), ids)]
                 } else {
                     arr.iter()
                         .map(|x| {
                             if let Some(s) = x.as_str() {
-                                (s.to_string(), state.smol_tok.encode(s))
+                                (s.to_string(), models.smol_tok.encode(s))
                             } else if let Some(sub) = x.as_array() {
                                 let ids: Vec<u32> = sub.iter().filter_map(|n| n.as_u64().map(|k| k as u32)).collect();
-                                (state.smol_tok.decode(&ids), ids)
+                                (models.smol_tok.decode(&ids), ids)
                             } else {
                                 (String::new(), Vec::new())
                             }
@@ -701,23 +1200,18 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             let is_sparse_moe = model_name.eq_ignore_ascii_case("sparse-platonic-moe");
             let is_plato_inject = model_name.eq_ignore_ascii_case("platonic-inject");
             let active_model = if model_name.contains("360") {
-                &state.smol360_model
+                &models.smol360_model
             } else {
-                &state.smol_model
+                &models.smol_model
             };
             let vocab = active_model.config.vocab_size;
-            let cap = active_model.config.max_seq_len.min(state.smol360_model.config.max_seq_len);
-            let kind = match kv_name {
-                "prealloc_flash" | "fp32" => KvCacheKind::PreallocFlash { capacity: cap },
-                "h2o_int8" => KvCacheKind::H2oInt8 { sink_len: 4, heavy_len: 124, recent_len: 128 },
-                "sliding_sink" => KvCacheKind::SlidingSink { sink_len: 4, window_size: 124 },
-                _ => KvCacheKind::QuantizedInt8 { capacity: cap },
-            };
+            let cap = active_model.config.max_seq_len.min(models.smol360_model.config.max_seq_len);
+            let kind = select_kv_kind(kv_name, cap);
 
             let mut choices = Vec::new();
             for (idx, (p, mut ids)) in prompt_ids_list.into_iter().enumerate() {
                 if ids.is_empty() {
-                    ids.push(state.smol_tok.eos_id);
+                    ids.push(models.smol_tok.eos_id);
                 }
                 if ids.len() >= cap - 2 {
                     ids = ids[ids.len() - (cap - 2)..].to_vec();
@@ -729,19 +1223,15 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                     let mut gen_ids = Vec::new();
 
                     if is_dense_moe || is_sparse_moe {
-                        // Fast 135M pass FIRST!
-                        let mut c135 = state.smol_model.new_smart_cache(kind, 1, &state.device);
-                        let lv135 = state.smol_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c135)?.to_vec()?;
+                        let mut c135 = models.smol_model.new_smart_cache(kind, 1, &state.device);
+                        let lv135 = models.smol_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c135)?.to_vec()?;
                         drop(c135);
 
-                        // Sparse confidence gate: check mean top-1/top-2 logit margin on tail tokens!
                         let tail_start = ids.len().saturating_sub(8).max(1);
-                        let mut min_margin = f32::INFINITY;
                         let mut sum_margin = 0.0f32;
                         let mut cnt_margin = 0usize;
                         for t in tail_start..ids.len() {
                             let (m, _, _, _) = logit_stats(&lv135[(t - 1) * vocab..t * vocab]);
-                            if m < min_margin { min_margin = m; }
                             sum_margin += m;
                             cnt_margin += 1;
                         }
@@ -756,46 +1246,42 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                             }
                             esc
                         };
-
                         let lv360_opt = if wake_360 {
-                            let mut c360 = state.smol360_model.new_smart_cache(kind, 1, &state.device);
-                            let lv = state.smol360_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c360)?.to_vec()?;
-                            Some(lv)
+                            let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+                            Some(models.smol360_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c360)?.to_vec()?)
                         } else {
                             None
                         };
 
                         if echo {
-                            tokens_str.push(state.smol_tok.decode(&[ids[0]]));
+                            tokens_str.push(models.smol_tok.decode(&[ids[0]]));
                             token_logprobs.push(None);
                             top_logprobs.push(None);
                             for t in 1..ids.len() {
                                 let row135 = &lv135[(t - 1) * vocab..t * vocab];
                                 let (lp, best_id, best_lp) = if let Some(ref lv360) = lv360_opt {
-                                    let row360 = &lv360[(t - 1) * vocab..t * vocab];
-                                    fused_logprob_row(row360, row135, 0.78, 0.22, ids[t] as usize)
+                                    fused_logprob_row(&lv360[(t - 1) * vocab..t * vocab], row135, 0.78, 0.22, ids[t] as usize)
                                 } else {
                                     let (_, lse, bid, blp) = logit_stats(row135);
                                     (row135[ids[t] as usize] - lse, bid, blp)
                                 };
-                                tokens_str.push(state.smol_tok.decode(&[ids[t]]));
+                                tokens_str.push(models.smol_tok.decode(&[ids[t]]));
                                 token_logprobs.push(Some(lp));
                                 let mut map = serde_json::Map::new();
-                                map.insert(state.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
+                                map.insert(models.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
                                 top_logprobs.push(Some(serde_json::Value::Object(map)));
                             }
                         }
                         if max_tokens > 0 {
                             let last135 = &lv135[(ids.len() - 1) * vocab..ids.len() * vocab];
                             let (_, next_id, gen_lp) = if let Some(ref lv360) = lv360_opt {
-                                let last360 = &lv360[(ids.len() - 1) * vocab..ids.len() * vocab];
-                                fused_logprob_row(last360, last135, 0.78, 0.22, 0)
+                                fused_logprob_row(&lv360[(ids.len() - 1) * vocab..ids.len() * vocab], last135, 0.78, 0.22, 0)
                             } else {
                                 let (_, _, bid, blp) = logit_stats(last135);
                                 (blp, bid, blp)
                             };
                             if echo {
-                                let gen_s = state.smol_tok.decode(&[next_id as u32]);
+                                let gen_s = models.smol_tok.decode(&[next_id as u32]);
                                 tokens_str.push(gen_s.clone());
                                 token_logprobs.push(Some(gen_lp));
                                 let mut map = serde_json::Map::new();
@@ -805,30 +1291,32 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                             gen_ids.push(next_id as u32);
                         }
                     } else if is_plato_inject {
-                        // True Latent-Space Plato's Key Procrustes Layer-26->25 Injection (zero backprop!)
+                        let plato_opt = state.plato.read().unwrap().clone();
+                        let Some(plato_mtx) = plato_opt else {
+                            return Err(ce_tensor::TensorError::InvalidArg("Plato's Key not yet calibrated".into()));
+                        };
                         let (tap_t1, tap_t2, key_clone) = {
-                            let pg = state.plato.lock().unwrap();
+                            let pg = plato_mtx.lock().unwrap();
                             (pg.tap_t1, pg.tap_t2, pg.key_t1_to_t2.clone())
                         };
-                        let h360_all = state.smol360_model.hidden_at_layer(&ids, 1, ids.len(), tap_t1)?.to_vec()?;
-                        let d360 = state.smol360_model.config.d_model;
+                        let h360_all = models.smol360_model.hidden_at_layer(&ids, 1, ids.len(), tap_t1)?.to_vec()?;
+                        let d360 = models.smol360_model.config.d_model;
                         let pos = ids.len().saturating_sub(2);
-                        let h360_pos = &h360_all[pos * d360..(pos + 1) * d360];
-                        let mapped = key_clone.transfer(h360_pos);
-                        let lv = state.smol_model
+                        let mapped = key_clone.transfer(&h360_all[pos * d360..(pos + 1) * d360]);
+                        let lv = models.smol_model
                             .forward_with_layer_swap(&ids, 1, ids.len(), tap_t2, pos, &mapped, 0.25)?
                             .to_vec()?;
                         if echo {
-                            tokens_str.push(state.smol_tok.decode(&[ids[0]]));
+                            tokens_str.push(models.smol_tok.decode(&[ids[0]]));
                             token_logprobs.push(None);
                             top_logprobs.push(None);
                             for t in 1..ids.len() {
                                 let row = &lv[(t - 1) * vocab..t * vocab];
                                 let (_, lse, best_id, best_lp) = logit_stats(row);
-                                tokens_str.push(state.smol_tok.decode(&[ids[t]]));
+                                tokens_str.push(models.smol_tok.decode(&[ids[t]]));
                                 token_logprobs.push(Some(row[ids[t] as usize] - lse));
                                 let mut map = serde_json::Map::new();
-                                map.insert(state.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
+                                map.insert(models.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
                                 top_logprobs.push(Some(serde_json::Value::Object(map)));
                             }
                         }
@@ -836,7 +1324,7 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                             let last_row = &lv[(ids.len() - 1) * vocab..ids.len() * vocab];
                             let (_, _, next_id, gen_lp) = logit_stats(last_row);
                             if echo {
-                                let gen_s = state.smol_tok.decode(&[next_id as u32]);
+                                let gen_s = models.smol_tok.decode(&[next_id as u32]);
                                 tokens_str.push(gen_s.clone());
                                 token_logprobs.push(Some(gen_lp));
                                 let mut map = serde_json::Map::new();
@@ -847,19 +1335,18 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                         }
                     } else {
                         let mut cache = active_model.new_smart_cache(kind, 1, &state.device);
-                        let logits = active_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut cache)?;
-                        let lv = logits.to_vec()?;
+                        let lv = active_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut cache)?.to_vec()?;
                         if echo {
-                            tokens_str.push(state.smol_tok.decode(&[ids[0]]));
+                            tokens_str.push(models.smol_tok.decode(&[ids[0]]));
                             token_logprobs.push(None);
                             top_logprobs.push(None);
                             for t in 1..ids.len() {
                                 let row = &lv[(t - 1) * vocab..t * vocab];
                                 let (_, lse, best_id, best_lp) = logit_stats(row);
-                                tokens_str.push(state.smol_tok.decode(&[ids[t]]));
+                                tokens_str.push(models.smol_tok.decode(&[ids[t]]));
                                 token_logprobs.push(Some(row[ids[t] as usize] - lse));
                                 let mut map = serde_json::Map::new();
-                                map.insert(state.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
+                                map.insert(models.smol_tok.decode(&[best_id as u32]), serde_json::json!(best_lp));
                                 top_logprobs.push(Some(serde_json::Value::Object(map)));
                             }
                         }
@@ -868,7 +1355,7 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                             let (_, _, next_u, gen_lp) = logit_stats(last_row);
                             let mut next = next_u as u32;
                             if echo {
-                                let gen_s = state.smol_tok.decode(&[next]);
+                                let gen_s = models.smol_tok.decode(&[next]);
                                 tokens_str.push(gen_s.clone());
                                 token_logprobs.push(Some(gen_lp));
                                 let mut map = serde_json::Map::new();
@@ -876,7 +1363,7 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                                 top_logprobs.push(Some(serde_json::Value::Object(map)));
                             }
                             for _ in 0..max_tokens {
-                                if next == state.smol_tok.eos_id || next == state.smol_tok.im_end_id {
+                                if next == models.smol_tok.eos_id || next == models.smol_tok.im_end_id {
                                     break;
                                 }
                                 gen_ids.push(next);
@@ -888,7 +1375,7 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                             }
                         }
                     }
-                    let gen_text = state.smol_tok.decode(&gen_ids);
+                    let gen_text = models.smol_tok.decode(&gen_ids);
                     let full_text = if echo { format!("{p}{gen_text}") } else { gen_text };
                     Ok((full_text, tokens_str, token_logprobs, top_logprobs))
                 });
@@ -902,7 +1389,7 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
                         }));
                     }
                     Err(e) => {
-                        return send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes());
+                        return send_resp(stream, "500 Internal Server Error", "application/json", format!("{{\"error\":\"{e}\"}}").as_bytes());
                     }
                 }
             }
@@ -914,158 +1401,14 @@ fn handle_req(stream: &mut TcpStream, state: &UnifiedServer) -> std::io::Result<
             });
             send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap())
         }
-        ("POST", "/api/chat") => {
-            let Ok(req) = serde_json::from_slice::<ChatReq>(&body) else {
-                return send_resp(stream, "400 Bad Request", "application/json", b"{\"error\":\"bad json\"}");
-            };
-            let last_user = req
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == "user")
-                .map(|m| m.content.as_str())
-                .unwrap_or("");
-            let history: Vec<(String, String)> = req
-                .messages
-                .iter()
-                .map(|m| (m.role.clone(), m.content.clone()))
-                .collect();
-
-            if req.mode == "math-rl" {
-                let t0 = Instant::now();
-                let norm = extract_math_query(last_user).unwrap_or_else(|| last_user.to_string());
-                let pred = state.awake.lock().unwrap().brain.solve_with_focus(&norm);
-                match pred {
-                    Ok((ans, conf, loops, raw_sp, _)) => {
-                        let dt = t0.elapsed().as_secs_f32().max(1e-5);
-                        let ans_str = format_class_answer(ans);
-                        let sp = humanize_scratchpad(&raw_sp);
-                        let resp = ChatResp {
-                            reply: format!("MathLogicSeqBrain (exited after {loops}/4 focus loops | scratchpad: {sp}): {ans_str} (confidence {:.1}%)", conf * 100.0),
-                            tokens: raw_sp.len().max(1),
-                            tok_per_sec: raw_sp.len().max(1) as f32 / dt,
-                            vram_bytes: 0,
-                            kv_cache: "Looped Carry-Chain MathLogicBrain".into(),
-                            device: state.device.name(),
-                            mode: "math-rl".into(),
-                        };
-                        return send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap());
-                    }
-                    Err(e) => {
-                        return send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes());
-                    }
+        ("GET", p) => {
+            if let Some(file_path) = resolve_static_asset(&state.web_dir, p) {
+                if let Ok(bytes) = std::fs::read(&file_path) {
+                    return send_resp(stream, "200 OK", content_type_for(&file_path), &bytes);
                 }
             }
-
-            // Hybrid Brain / Platonic-MoE mode:
-            // 1. If prompt is long (>800 chars), engage 3-Tier Multi-Layer Movable Focus Memory!
-            // 2. Consult Autoregressive Carry-Chain MathLogicBrain on math/algebra/word/logic queries.
-            // 3. Run Heterogeneous Multi-Model Platonic MoE across ALL 3 models (360M + 135M + Student) via Plato's Keys!
-            let mut history = history;
-            let mut focus_note = String::new();
-            if (req.mode == "brain" || req.mode == "moe") && last_user.len() > 800 {
-                let doc_ids = state.smol_tok.encode(last_user);
-                if doc_ids.len() > 220 {
-                    let mut focus = AgentFocusOrchestrator::new(64, 2);
-                    focus.ingest_document(&state.smol_tok, &doc_ids);
-                    let tail_q = &last_user[last_user.len().saturating_sub(180)..];
-                    let (pages, fovea_ids) = focus.move_focus(&state.smol_tok, tail_q);
-                    let focused_text = format!(
-                        "Focused context excerpt:\n{}\n\nQuestion:\n{}",
-                        state.smol_tok.decode(&fovea_ids),
-                        tail_q
-                    );
-                    if let Some(m) = history.iter_mut().rev().find(|(r, _)| r == "user") {
-                        m.1 = focused_text;
-                    }
-                    focus_note = format!(" | FocusPages={pages:?} ({}->{})", doc_ids.len(), fovea_ids.len());
-                }
-            }
-
-            let mut system = "You are a helpful, concise, accurate AI assistant running in pure Rust on an NVIDIA GTX 1060 GPU.".to_string();
-            let mut math_cortex_line = String::new();
-            let mut math_direct_prefix: Option<String> = None;
-            if req.mode == "brain" || req.mode == "moe" {
-                if let Some(eq) = extract_math_query(last_user) {
-                    if let Ok((ans, conf, loops, raw_sp, _)) = state.awake.lock().unwrap().brain.solve_with_focus(&eq) {
-                        if conf >= 0.45 {
-                            let ans_str = format_class_answer(ans);
-                            let sp = humanize_scratchpad(&raw_sp);
-                            math_direct_prefix = Some(format!("{ans_str} (computed via MathLogicCortex: {sp})"));
-                            system.push_str(&format!(
-                                " The verified answer to `{eq}` is `{ans_str}` ({sp}). State `{ans_str}` clearly in 1 concise sentence."
-                            ));
-                            math_cortex_line = format!(" | MathLogicCortex({loops}/4 loops, {sp}, conf={:.0}%)", conf * 100.0);
-                        }
-                    }
-                }
-            }
-
-            let max_new = req.max_tokens.clamp(1, 200);
-            if req.mode == "brain" || req.mode == "moe" {
-                // TRUE SPARSE PLATONIC ROUTING: Fast 135M by default (~60-68 tok/s), only wake 360M if uncertain!
-                match generate_sparse_platonic(
-                    &state.smol_model,
-                    &state.smol360_model,
-                    &state.smol_tok,
-                    &state.device,
-                    &system,
-                    &history,
-                    &req.kv_cache,
-                    req.temperature,
-                    max_new,
-                    2.2,
-                ) {
-                    Ok((mut reply, tokens, tps, vram, kv_label, escalated, margin)) => {
-                        if let Some(prefix) = math_direct_prefix {
-                            if !reply.contains(prefix.split_whitespace().next().unwrap_or("")) {
-                                reply = format!("{prefix}\n{reply}");
-                            }
-                        }
-                        let route_tag = if escalated {
-                            format!("Sparse-Platonic [ESCALATED 360M | margin={margin:.2}]{math_cortex_line}{focus_note}")
-                        } else {
-                            format!("Sparse-Platonic [FAST 135M | margin={margin:.2}]{math_cortex_line}{focus_note}")
-                        };
-                        reply = format!("{reply}\n  ({route_tag})");
-                        let resp = ChatResp {
-                            reply,
-                            tokens,
-                            tok_per_sec: tps,
-                            vram_bytes: vram,
-                            kv_cache: kv_label.into(),
-                            device: state.device.name(),
-                            mode: req.mode,
-                        };
-                        return send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap());
-                    }
-                    Err(e) => {
-                        return send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes());
-                    }
-                }
-            }
-
-            let active_model = if req.mode == "smollm2" {
-                &state.smol_model
-            } else {
-                &state.smol360_model
-            };
-            match generate_with_model(active_model, &state.smol_tok, &state.device, &system, &history, &req.kv_cache, req.temperature, max_new) {
-                Ok((reply, tokens, tps, vram, kv_label)) => {
-                    let resp = ChatResp {
-                        reply,
-                        tokens,
-                        tok_per_sec: tps,
-                        vram_bytes: vram,
-                        kv_cache: kv_label,
-                        device: state.device.name(),
-                        mode: req.mode,
-                    };
-                    send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap())
-                }
-                Err(e) => send_resp(stream, "500 Internal Server Error", "text/plain", format!("{e}").as_bytes()),
-            }
+            send_resp(stream, "404 Not Found", "text/plain", b"not found")
         }
-        _ => send_resp(stream, "404 Not Found", "text/plain", b"not found"),
+        _ => send_resp(stream, "405 Method Not Allowed", "text/plain", b"method not allowed"),
     }
 }
