@@ -143,6 +143,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ce-lab"
+version = "0.1.0"
+dependencies = [
+ "ce-infer",
+ "ce-nn",
+ "ce-tensor",
+ "ce-train",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ce-llm-cli"
 version = "0.1.0"
 dependencies = [
