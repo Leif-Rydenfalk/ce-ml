@@ -8,6 +8,9 @@
 //! - **ALICE-Run (`stage1` + `stage0`)**: Splits Transformer layers across physical machines,
 //!   streaming INT8-compressed hidden activations over `ce-net` with bit-tight parity!
 
+mod arch_lab;
+mod multimodal_gen;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -903,6 +906,9 @@ fn main() {
         "stage1" => cmd_stage1(rest),
         "stage0" => cmd_stage0(rest),
         "wifi-bench" => cmd_wifi_bench(rest),
+        "arch-lab" => arch_lab::cmd_arch_lab(rest),
+        "gen-image" => multimodal_gen::cmd_multimodal_gen(rest, false),
+        "gen-video" => multimodal_gen::cmd_multimodal_gen(rest, true),
         _ => {
             eprintln!("ce-dist — Project ALICE Distributed Training & Pipeline Inference over ce-net");
             eprintln!("  ce-dist coordinator [--addr 0.0.0.0:8790] [--d-model 192] [--layers 4] [--quorum 2]");
@@ -910,6 +916,9 @@ fn main() {
             eprintln!("  ce-dist stage1      [--addr 0.0.0.0:8791] [--d-model 384] [--layers 8] [--device best|cpu]");
             eprintln!("  ce-dist stage0      [--stage1 IP:8791] [--d-model 384] [--layers 8] [--device cpu]");
             eprintln!("  ce-dist wifi-bench  [--wifi-rtt-ms 8] [--wifi-jitter-ms 4] [--hops 6] [--draft-k 8] [--batch-users 8] [--device best|cpu]");
+            eprintln!("  ce-dist arch-lab    [--device gpu|best|cpu] [--layers 12] [--d-model 1024] [--d-ff 2816] [--wifi-rtt-ms 8] [--hf-model PATH]");
+            eprintln!("  ce-dist gen-image   [--device gpu|best|cpu] [--prompt TEXT] [--steps 8] [--out PATH]");
+            eprintln!("  ce-dist gen-video   [--device gpu|best|cpu] [--prompt TEXT] [--frames 8] [--steps 6]");
             Ok(())
         }
     };
