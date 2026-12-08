@@ -4,6 +4,7 @@
 pub mod attention;
 pub mod ffn;
 pub mod kv_cache;
+pub mod kv_sota_impl;
 pub mod layers;
 pub mod mla;
 pub mod module;
@@ -13,7 +14,9 @@ pub mod yoco_mla;
 
 pub use attention::{KvCache, LayerKvCache, MultiHeadAttention, RotaryEmbedding};
 pub use ffn::{Ffn, FfnKind, MixtureOfExperts, Mlp, SwiGLU};
-pub use kv_cache::{BlockAllocator, KvCacheKind, SmartKvCache, SmartLayerKvCache};
+pub use kv_cache::{
+    BlockAllocator, KvCacheKind, SmartKvCache, SmartLayerKvCache, SwappedKvSnapshot, SwappedLayerKv,
+};
 pub use layers::{Activation, Dropout, Embedding, LayerNorm, Linear, Norm, NormKind, RmsNorm};
 pub use mla::{
     DeepSeekMlaLM, MlaCacheKind, MlaConfig, MlaKvCache, MlaLayerCache, MlaTransformerBlock,
@@ -236,5 +239,123 @@ mod tests {
         for (name, p) in vm.named_params() {
             assert!(p.grad().is_some(), "MoE missing grad for {name}");
         }
+    }
+
+    #[test]
+    fn test_wht_orthogonality_and_sota_kv_prefix_swap_exact() {
+        // 1. Verify Sylvester Walsh-Hadamard transform is strictly orthogonal: H(H(x)) == x
+        let orig: Vec<f32> = (0..64).map(|i| ((i as f32 * 0.37).sin()) * 3.5).collect();
+        let mut v = orig.clone();
+        kv_sota_impl::wht_ortho_inplace(&mut v);
+        let norm_orig: f32 = orig.iter().map(|x| x * x).sum();
+        let norm_rot: f32 = v.iter().map(|x| x * x).sum();
+        assert!((norm_orig - norm_rot).abs() < 1e-3, "WHT norm mismatch");
+        kv_sota_impl::wht_ortho_inplace(&mut v);
+        let inv_err = orig
+            .iter()
+            .zip(v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(inv_err < 1e-4, "WHT inverse error too large: {inv_err}");
+
+        // 2. Verify fork_prefix & swap_out_to_ram -> swap_in_from_ram are BIT-EXACT (0.0 diff) on active device (GPU or CPU)!
+        let dev = Device::best();
+        let vm = VarMap::with_seed(dev.clone(), 314);
+        let mut cfg = TransformerConfig::tiny_chat(32);
+        cfg.d_model = 64;
+        cfg.n_layers = 2;
+        cfg.n_heads = 4;
+        cfg.n_kv_heads = 2;
+        cfg.d_ff = 128;
+        let model = TransformerLM::new(cfg, vm.builder()).unwrap();
+        let prefix = vec![1u32, 4, 7, 2, 11, 8, 3, 9];
+        let suffix = vec![5u32, 12, 6, 15];
+
+        no_grad(|| {
+            for kind in [
+                KvCacheKind::PreallocFlash { capacity: 64 },
+                KvCacheKind::QuantizedInt8 { capacity: 64 },
+            ] {
+                // Reference: continuous run
+                let mut ref_cache = model.new_smart_cache(kind, 1, &dev);
+                let _ = model
+                    .forward_with_smart_cache(&prefix, 1, prefix.len(), &mut ref_cache)
+                    .unwrap();
+                let mut ref_last = Vec::new();
+                for &tok in &suffix {
+                    ref_last = model
+                        .forward_with_smart_cache(&[tok], 1, 1, &mut ref_cache)
+                        .unwrap()
+                        .to_vec()
+                        .unwrap();
+                }
+
+                // Shared prefix fork + RAM swap roundtrip
+                let mut base_cache = model.new_smart_cache(kind, 1, &dev);
+                let _ = model
+                    .forward_with_smart_cache(&prefix, 1, prefix.len(), &mut base_cache)
+                    .unwrap();
+                let forked = base_cache.fork_prefix(&dev).unwrap();
+                let ram_snap = forked.swap_out_to_ram(&dev).unwrap();
+                assert!(ram_snap.ram_bytes() > 0);
+                let mut restored = SmartKvCache::swap_in_from_ram(&ram_snap, &dev).unwrap();
+                let mut rest_last = Vec::new();
+                for &tok in &suffix {
+                    rest_last = model
+                        .forward_with_smart_cache(&[tok], 1, 1, &mut restored)
+                        .unwrap()
+                        .to_vec()
+                        .unwrap();
+                }
+
+                let max_err = ref_last
+                    .iter()
+                    .zip(rest_last.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(
+                    max_err, 0.0,
+                    "{} fork+swap should be bit-exact, got {max_err}",
+                    kind.label()
+                );
+            }
+
+            // 3. Smoke-test all 4 SOTA KV caches end-to-end
+            let seq: Vec<u32> = (0..48).map(|i| (i % 30 + 1) as u32).collect();
+            for kind in [
+                KvCacheKind::KiviQ4 {
+                    sink_len: 4,
+                    recent_len: 8,
+                },
+                KvCacheKind::TurboQuantQjl {
+                    sink_len: 4,
+                    recent_len: 8,
+                },
+                KvCacheKind::BasinQuest {
+                    vram_budget: 24,
+                    block_size: 4,
+                },
+                KvCacheKind::DuoAttention {
+                    sink_len: 4,
+                    recent_len: 12,
+                    retrieval_heads: 1,
+                },
+            ] {
+                let mut cache = model.new_smart_cache(kind, 1, &dev);
+                let _ = model
+                    .forward_with_smart_cache(&seq[..40], 1, 40, &mut cache)
+                    .unwrap();
+                let mut last = Vec::new();
+                for &tok in &seq[40..] {
+                    last = model
+                        .forward_with_smart_cache(&[tok], 1, 1, &mut cache)
+                        .unwrap()
+                        .to_vec()
+                        .unwrap();
+                }
+                assert!(last.iter().all(|x| x.is_finite()), "{} produced NaN", kind.label());
+                assert!(cache.active_vram_bytes() > 0);
+            }
+        });
     }
 }

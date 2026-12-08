@@ -5,10 +5,10 @@
 //! 4. `QuantizedInt8KvCache` — 4x VRAM-compressed packed INT8 + fused on-the-fly dequant Flash-Decode
 //! 5. `PagedKvCache`         — vLLM-style dynamic block allocator + page table + fused PagedAttention
 
-use ce_tensor::kv_ops::{
-    self, DeviceF32Buf, DeviceU32Buf,
-};
+use ce_tensor::kv_ops::{self, DeviceF32Buf, DeviceU32Buf};
 use ce_tensor::{Device, Result, Tensor, TensorError};
+
+use crate::kv_sota_impl::{BasinQuestLayer, DuoAttentionLayer, KiviQ4Layer, TurboQuantLayer};
 
 /// Configuration selecting which KV cache strategy to instantiate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,29 @@ pub enum KvCacheKind {
         heavy_len: usize,
         recent_len: usize,
     },
+    /// Asymmetric KIVI 4-bit KV: Per-channel 4-bit Keys + Per-token 4-bit Values + FP32 sink/recent buffer.
+    KiviQ4 {
+        sink_len: usize,
+        recent_len: usize,
+    },
+    /// Google TurboQuant (ICLR 2026): Sylvester WHT orthogonal rotation + 3-bit Gaussian Lloyd-Max
+    /// centroids + 1-bit QJL unbiased residual inner-product sketch (~3.5 bits/val).
+    TurboQuantQjl {
+        sink_len: usize,
+        recent_len: usize,
+    },
+    /// BasinKV / Quest bounded-VRAM sparse offload: Quest `[k_min, k_max]` bounds in VRAM + full INT8
+    /// blocks in CPU RAM with per-step top-K block retrieval (zero permanent eviction amnesia!).
+    BasinQuest {
+        vram_budget: usize,
+        block_size: usize,
+    },
+    /// DuoAttention head split: `retrieval_heads` keep full INT8 KV, remaining streaming heads keep O(1) sink+recent.
+    DuoAttention {
+        sink_len: usize,
+        recent_len: usize,
+        retrieval_heads: usize,
+    },
 }
 
 impl KvCacheKind {
@@ -49,6 +72,23 @@ impl KvCacheKind {
                 heavy_len,
                 recent_len,
             } => format!("H2O+Sink INT8 ({sink_len}+{heavy_len}+{recent_len})"),
+            Self::KiviQ4 {
+                sink_len,
+                recent_len,
+            } => format!("KIVI-Q4 Asym ({sink_len}+{recent_len})"),
+            Self::TurboQuantQjl {
+                sink_len,
+                recent_len,
+            } => format!("TurboQuant 3b+QJL ({sink_len}+{recent_len})"),
+            Self::BasinQuest {
+                vram_budget,
+                block_size,
+            } => format!("BasinKV/Quest (bud={vram_budget},b={block_size})"),
+            Self::DuoAttention {
+                sink_len,
+                recent_len,
+                retrieval_heads,
+            } => format!("DuoAttn (ret={retrieval_heads},{sink_len}+{recent_len})"),
         }
     }
 }
@@ -162,6 +202,10 @@ pub enum SmartLayerKvCache {
         /// Running eviction count for telemetry.
         evictions: usize,
     },
+    KiviQ4(KiviQ4Layer),
+    TurboQuantQjl(TurboQuantLayer),
+    BasinQuest(BasinQuestLayer),
+    DuoAttention(DuoAttentionLayer),
 }
 
 impl SmartLayerKvCache {
@@ -274,6 +318,29 @@ impl SmartLayerKvCache {
                     evictions: 0,
                 }
             }
+            KvCacheKind::KiviQ4 {
+                sink_len,
+                recent_len,
+            } => Self::KiviQ4(KiviQ4Layer::new(h_kv, head_dim, sink_len, recent_len)),
+            KvCacheKind::TurboQuantQjl {
+                sink_len,
+                recent_len,
+            } => Self::TurboQuantQjl(TurboQuantLayer::new(h_kv, head_dim, sink_len, recent_len)),
+            KvCacheKind::BasinQuest {
+                vram_budget,
+                block_size,
+            } => Self::BasinQuest(BasinQuestLayer::new(h_kv, head_dim, vram_budget, block_size)),
+            KvCacheKind::DuoAttention {
+                sink_len,
+                recent_len,
+                retrieval_heads,
+            } => Self::DuoAttention(DuoAttentionLayer::new(
+                h_kv,
+                head_dim,
+                sink_len,
+                recent_len,
+                retrieval_heads,
+            )),
         }
     }
 
@@ -287,6 +354,10 @@ impl SmartLayerKvCache {
             Self::SlidingSink { logical_len, .. } | Self::H2oInt8 { logical_len, .. } => {
                 *logical_len
             }
+            Self::KiviQ4(l) => l.seq_len,
+            Self::TurboQuantQjl(l) => l.seq_len,
+            Self::BasinQuest(l) => l.seq_len,
+            Self::DuoAttention(l) => l.seq_len,
         }
     }
 
@@ -303,6 +374,7 @@ impl SmartLayerKvCache {
                 capacity,
                 ..
             } => (*logical_len).min(*capacity),
+            Self::BasinQuest(l) => l.seq_len.min(l.vram_budget),
             _ => self.seq_len(),
         }
     }
@@ -358,13 +430,21 @@ impl SmartLayerKvCache {
                 capacity,
                 ..
             } => 2 * b * h_kv * (*logical_len).min(*capacity) * (d + 4),
+            Self::KiviQ4(l) => l.active_vram_bytes(),
+            Self::TurboQuantQjl(l) => l.active_vram_bytes(),
+            Self::BasinQuest(l) => l.active_vram_bytes(),
+            Self::DuoAttention(l) => l.active_vram_bytes(),
         }
     }
 
     /// Total reserved VRAM bytes in backing buffers.
     pub fn reserved_vram_bytes(&self) -> usize {
         match self {
-            Self::Concat { .. } => self.active_vram_bytes(),
+            Self::Concat { .. }
+            | Self::KiviQ4(_)
+            | Self::TurboQuantQjl(_)
+            | Self::BasinQuest(_)
+            | Self::DuoAttention(_) => self.active_vram_bytes(),
             Self::PreallocFlash { k, v, .. } | Self::SlidingSink { k, v, .. } => {
                 k.byte_len() + v.byte_len()
             }
@@ -648,6 +728,10 @@ impl SmartLayerKvCache {
                 }
                 Ok(())
             }
+            Self::KiviQ4(l) => l.append(new_k, new_v),
+            Self::TurboQuantQjl(l) => l.append(new_k, new_v),
+            Self::BasinQuest(l) => l.append(new_k, new_v),
+            Self::DuoAttention(l) => l.append(new_k, new_v),
         }
     }
 
@@ -743,7 +827,210 @@ impl SmartLayerKvCache {
                     q, k_q, k_scales, v_q, v_scales, *b, h_q, *h_kv, *d, *capacity, valid, scale,
                 )
             }
+            Self::KiviQ4(l) => l.decode_attend(q, h_q, scale),
+            Self::TurboQuantQjl(l) => l.decode_attend(q, h_q, scale),
+            Self::BasinQuest(l) => l.decode_attend(q, h_q, scale),
+            Self::DuoAttention(l) => l.decode_attend(q, h_q, scale),
         }
+    }
+
+    /// Deep-fork this layer's KV state directly on device (fast GPU-to-GPU DMA for Shared Prefix Pools).
+    pub fn fork_prefix(&self, device: &Device) -> Result<Self> {
+        match self {
+            Self::PreallocFlash {
+                k,
+                v,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+            } => Ok(Self::PreallocFlash {
+                k: k.clone_device(device)?,
+                v: v.clone_device(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+            }),
+            Self::QuantizedInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+            } => Ok(Self::QuantizedInt8 {
+                k_q: k_q.clone_device(device)?,
+                k_scales: k_scales.clone_device(device)?,
+                v_q: v_q.clone_device(device)?,
+                v_scales: v_scales.clone_device(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+            }),
+            Self::Concat { k, v } => Ok(Self::Concat {
+                k: k.clone(),
+                v: v.clone(),
+            }),
+            Self::KiviQ4(l) => Ok(Self::KiviQ4(l.clone())),
+            Self::TurboQuantQjl(l) => Ok(Self::TurboQuantQjl(l.clone())),
+            Self::BasinQuest(l) => Ok(Self::BasinQuest(l.clone())),
+            Self::DuoAttention(l) => Ok(Self::DuoAttention(l.clone())),
+            _ => Err(TensorError::InvalidArg(
+                "fork_prefix currently supports PreallocFlash, QuantizedInt8, Concat, and SOTA KV caches".into(),
+            )),
+        }
+    }
+
+    /// Evict this layer's KV state from GPU VRAM into lossless CPU host RAM (Idle-Agent Paging).
+    pub fn swap_out_to_ram(&self, device: &Device) -> Result<SwappedLayerKv> {
+        match self {
+            Self::PreallocFlash {
+                k,
+                v,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+            } => Ok(SwappedLayerKv::PreallocFlash {
+                k: k.to_host_vec(device)?,
+                v: v.to_host_vec(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+            }),
+            Self::QuantizedInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+            } => Ok(SwappedLayerKv::QuantizedInt8 {
+                k_q: k_q.to_host_vec(device)?,
+                k_scales: k_scales.to_host_vec(device)?,
+                v_q: v_q.to_host_vec(device)?,
+                v_scales: v_scales.to_host_vec(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+            }),
+            _ => Err(TensorError::InvalidArg(
+                "swap_out_to_ram supports PreallocFlash and QuantizedInt8 caches".into(),
+            )),
+        }
+    }
+
+    /// Restore a swapped-out CPU RAM KV layer back into GPU VRAM bit-exactly!
+    pub fn swap_in_from_ram(snap: &SwappedLayerKv, device: &Device) -> Result<Self> {
+        match snap {
+            SwappedLayerKv::PreallocFlash {
+                k,
+                v,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+            } => Ok(Self::PreallocFlash {
+                k: DeviceF32Buf::from_slice(k, device),
+                v: DeviceF32Buf::from_slice(v, device),
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+            }),
+            SwappedLayerKv::QuantizedInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+            } => Ok(Self::QuantizedInt8 {
+                k_q: DeviceU32Buf::from_slice(k_q, device),
+                k_scales: DeviceF32Buf::from_slice(k_scales, device),
+                v_q: DeviceU32Buf::from_slice(v_q, device),
+                v_scales: DeviceF32Buf::from_slice(v_scales, device),
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+            }),
+        }
+    }
+}
+
+/// Host CPU RAM snapshot of a single layer's KV cache (for zero-VRAM idle-agent paging).
+#[derive(Debug, Clone)]
+pub enum SwappedLayerKv {
+    PreallocFlash {
+        k: Vec<f32>,
+        v: Vec<f32>,
+        b: usize,
+        h_kv: usize,
+        d: usize,
+        capacity: usize,
+        seq_len: usize,
+    },
+    QuantizedInt8 {
+        k_q: Vec<u32>,
+        k_scales: Vec<f32>,
+        v_q: Vec<u32>,
+        v_scales: Vec<f32>,
+        b: usize,
+        h_kv: usize,
+        d: usize,
+        capacity: usize,
+        seq_len: usize,
+    },
+}
+
+impl SwappedLayerKv {
+    pub fn ram_bytes(&self) -> usize {
+        match self {
+            Self::PreallocFlash { k, v, .. } => (k.len() + v.len()) * 4,
+            Self::QuantizedInt8 {
+                k_q,
+                k_scales,
+                v_q,
+                v_scales,
+                ..
+            } => (k_q.len() + k_scales.len() + v_q.len() + v_scales.len()) * 4,
+        }
+    }
+}
+
+/// Full multi-layer CPU RAM snapshot of an idle agent's KV cache (0 bytes GPU VRAM!).
+#[derive(Debug, Clone)]
+pub struct SwappedKvSnapshot {
+    pub kind: KvCacheKind,
+    pub layers: Vec<SwappedLayerKv>,
+}
+
+impl SwappedKvSnapshot {
+    pub fn ram_bytes(&self) -> usize {
+        self.layers.iter().map(|l| l.ram_bytes()).sum()
     }
 }
 
@@ -767,6 +1054,42 @@ impl SmartKvCache {
             .map(|_| SmartLayerKvCache::new(kind, batch, h_kv, head_dim, device))
             .collect();
         Self { kind, layers }
+    }
+
+    /// Fork a pre-populated prefix cache for a new parallel agent slot (bit-exact, GPU-to-GPU DMA!).
+    pub fn fork_prefix(&self, device: &Device) -> Result<Self> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layers.push(l.fork_prefix(device)?);
+        }
+        Ok(Self {
+            kind: self.kind,
+            layers,
+        })
+    }
+
+    /// Swap this entire multi-layer KV cache out of GPU VRAM into CPU RAM (frees 100% of its VRAM!).
+    pub fn swap_out_to_ram(&self, device: &Device) -> Result<SwappedKvSnapshot> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for l in &self.layers {
+            layers.push(l.swap_out_to_ram(device)?);
+        }
+        Ok(SwappedKvSnapshot {
+            kind: self.kind,
+            layers,
+        })
+    }
+
+    /// Swap a paused agent's KV cache back from CPU RAM onto GPU VRAM bit-exactly!
+    pub fn swap_in_from_ram(snap: &SwappedKvSnapshot, device: &Device) -> Result<Self> {
+        let mut layers = Vec::with_capacity(snap.layers.len());
+        for l in &snap.layers {
+            layers.push(SmartLayerKvCache::swap_in_from_ram(l, device)?);
+        }
+        Ok(Self {
+            kind: snap.kind,
+            layers,
+        })
     }
 
     pub fn seq_len(&self) -> usize {

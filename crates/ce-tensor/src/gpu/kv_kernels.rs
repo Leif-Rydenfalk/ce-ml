@@ -134,6 +134,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 
@@ -339,6 +340,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 
@@ -524,6 +526,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 
@@ -666,6 +669,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 
@@ -810,6 +814,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 
@@ -966,6 +971,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 
@@ -1171,6 +1177,7 @@ fn main(
             stride = stride / 2u;
         }
         let tile_max = sh_red[0];
+        workgroupBarrier();
         let new_max = max(run_max, tile_max);
         let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
 

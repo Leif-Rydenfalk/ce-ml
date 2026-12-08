@@ -31,6 +31,30 @@ impl DeviceF32Buf {
         }
     }
 
+    pub fn from_slice(data: &[f32], device: &Device) -> Self {
+        match device {
+            Device::Cpu => Self::Cpu(data.to_vec()),
+            Device::Gpu(ctx) => Self::Gpu(ctx.upload_f32(data)),
+        }
+    }
+
+    pub fn to_host_vec(&self, device: &Device) -> Result<Vec<f32>> {
+        match (self, device) {
+            (Self::Cpu(v), _) => Ok(v.clone()),
+            (Self::Gpu(b), Device::Gpu(ctx)) => ctx.read_f32(b),
+            _ => Err(TensorError::DeviceMismatch("kv_buf".into(), device.name())),
+        }
+    }
+
+    /// Deep-clone buffer directly on device (fast GPU-to-GPU DMA with zero PCIe roundtrip!).
+    pub fn clone_device(&self, device: &Device) -> Result<Self> {
+        match (self, device) {
+            (Self::Cpu(v), Device::Cpu) => Ok(Self::Cpu(v.clone())),
+            (Self::Gpu(b), Device::Gpu(ctx)) => Ok(Self::Gpu(ctx.clone_buffer(b))),
+            _ => Err(TensorError::DeviceMismatch("kv_buf".into(), device.name())),
+        }
+    }
+
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Cpu(v) => v.len() * 4,
@@ -58,6 +82,26 @@ impl DeviceU32Buf {
         match device {
             Device::Cpu => Self::Cpu(data.to_vec()),
             Device::Gpu(ctx) => Self::Gpu(ctx.upload_u32(data)),
+        }
+    }
+
+    pub fn to_host_vec(&self, device: &Device) -> Result<Vec<u32>> {
+        match (self, device) {
+            (Self::Cpu(v), _) => Ok(v.clone()),
+            (Self::Gpu(b), Device::Gpu(ctx)) => {
+                let f = ctx.read_f32(b)?;
+                Ok(bytemuck::cast_slice::<f32, u32>(&f).to_vec())
+            }
+            _ => Err(TensorError::DeviceMismatch("kv_buf".into(), device.name())),
+        }
+    }
+
+    /// Deep-clone packed `u32` buffer directly on device (fast GPU-to-GPU DMA!).
+    pub fn clone_device(&self, device: &Device) -> Result<Self> {
+        match (self, device) {
+            (Self::Cpu(v), Device::Cpu) => Ok(Self::Cpu(v.clone())),
+            (Self::Gpu(b), Device::Gpu(ctx)) => Ok(Self::Gpu(ctx.clone_buffer(b))),
+            _ => Err(TensorError::DeviceMismatch("kv_buf".into(), device.name())),
         }
     }
 

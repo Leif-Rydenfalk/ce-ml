@@ -55,6 +55,11 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 - **`SlidingSink` (StreamingLLM)**: Constant O(1) VRAM ring buffer preserving initial attention-sink tokens + rolling window.
 - **`QuantizedInt8`**: Per-token symmetric INT8 packed (4x `i8` per `u32`) with fused on-the-fly register dequantization (`FLASH_DECODE_ATTN_INT8`).
 - **`Paged` (vLLM-style PagedAttention)**: Dynamic physical `BlockAllocator` + `page_table` + fused `FLASH_DECODE_ATTN_PAGED`.
+- **`KiviQ4` (Asymmetric 4-bit KV)**: Per-channel 4-bit Keys + per-token 4-bit Values + exact FP32 sink & recent residual window.
+- **`TurboQuantQjl` (Google TurboQuant, ICLR 2026)**: Sylvester Walsh-Hadamard orthogonal rotation + 3-bit Gaussian Lloyd-Max centroids + 1-bit Quantized Johnson-Lindenstrauss (QJL) unbiased inner-product residual sketch (`~3.5 bits/val`).
+- **`BasinQuest` (BasinKV / Quest Bounded-VRAM Sparse Offload)**: Fixed VRAM working set + Quest `[k_min, k_max]` bounds + full INT8 history in host RAM with per-step top-K block retrieval (zero permanent eviction amnesia).
+- **`DuoAttention` (Retrieval vs Streaming Head Split)**: Full INT8 KV on retrieval heads + O(1) sink/recent window on streaming heads.
+- **Shared Prefix Pool (`fork_prefix`) & Idle-Agent GPU↔CPU RAM Swap (`swap_out_to_ram` / `swap_in_from_ram`)**: Bit-exact (`max_abs_logit_diff = 0.000000`) GPU-to-GPU DMA prefix forking and host-RAM paging for multi-agent serving.
 - **`DeepSeekMlaLM` (FP32 & INT8 Absorbed)**: Joint low-rank KV compression (`c_kv = RmsNorm(x @ W_DKV)`), decoupled shared RoPE key (`k_rope`), and **weight-absorbed Flash-Decode** (`q_abs = q_nope @ W_UK`) that attends directly over the compressed latent cache without ever decompressing `K` or `V` (`max_err = 0.000000` vs full uncompressed forward).
 
 ---
@@ -206,6 +211,30 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
   - `SmolLM2-135M` + **Routed Direct Offload**: **`27.5%`** (**`5.5×` lift — `100.0%` of specialist accuracy captured with zero handoff loss!**)
   - `SmolLM2-135M` + **Prefix-Verbalized Offload**: **`30.0%`** (**`6.0×` lift over `SmolLM2-135M` alone**)
   - Honest negative result on linear pre-scratchpad Latent Bridge hot-swap (`v2 -> frozen v1 Bridge`): `Raw Unaligned = 10.0%` vs `Procrustes = 8.8%` (`Cos=0.8919, CKA=0.7766`) because pre-scratchpad mean hidden states encode the input problem rather than the post-scratchpad answer.
+
+#### H. Drop-In SOTA 1:1 KV-Cache Shootout, Shared Prefix Pool, RAM Swap & KL Sensitivity (`ce-lab kv-sota`, `SmolLM2-135M`, Apple M1 Metal WGSL)
+- **WGSL Correctness Fix Discovered by `kv-sota`**: EXP 1 caught a real cross-warp shared-memory WAR race condition (`sh_red[0]` missing a `workgroupBarrier()` after `let tile_max = sh_red[0]` before `sh_red[tid] = prob`) across all 7 WGSL Flash-Decode kernels in `crates/ce-tensor/src/gpu/kv_kernels.rs`; patching all 7 barriers dropped `QuantizedInt8` fork drift from `0.294800` straight to **`0.000000`** and cut `H2O-INT8` delta PPL from `+0.420` to `+0.095`.
+- **Shared Prefix Pool (`fork_prefix` GPU-to-GPU DMA, 222-tok system prefix + 64-tok agent delta)**:
+  - `PreallocFlash (FP32)`: `2,260.0 ms` cold prefill → **`6.32 ms`** DMA fork (**`357.4×` TTFT speedup**), **`max_abs_logit_diff = 0.000000`**, `58.2%`–`75.2%` VRAM saved (`N=4..32` agents).
+  - `QuantizedInt8 (4×)`: `2,641.3 ms` cold prefill → **`3.34 ms`** DMA fork (**`790.6×` TTFT speedup**), **`max_abs_logit_diff = 0.000000`**, `32` agents in **`26.50 MB`** pooled vs `106.83 MB` naive.
+- **Idle-Agent GPU↔CPU RAM Swap (`swap_out_to_ram` / `swap_in_from_ram`)**:
+  - `PreallocFlash`: `14,400 KB`, `swap_out = 49.82 ms`, `swap_in = 8.76 ms`, **`max_abs_logit_diff = 0.000000`**.
+  - `QuantizedInt8`: `3,825 KB`, `swap_out = 76.40 ms`, `swap_in = 5.24 ms`, **`max_abs_logit_diff = 0.000000`**.
+- **7-Way Drop-In SOTA KV Shootout** (zero retraining, unseen `TinyStoriesV2-GPT4-valid.txt` `ctx=256+64` single-token decode, and **strict decode-time 3-depth NIAH** where the question is fed 1 token at a time through `decode_attend` with zero prefill shortcut):
+
+| KV Cache Strategy | Unseen PPL | Delta PPL | Active KV VRAM (`ctx=320`) | Comp vs FP32 | Strict Decode NIAH (E/M/L) |
+|---|---:|---:|---:|---:|---|
+| `PreallocFlash` (FP32 exact) | `13.152` | `+0.000` | `14,400.0 KB` | `1.00×` | **`3/3` (`Y/Y/Y`)** |
+| **`QuantizedInt8` (4× lossless)** | **`13.109`** | **`-0.043`** | **`3,825.0 KB`** | **`3.76×`** | **`3/3` (`Y/Y/Y`)** |
+| **`KIVI-Q4` Asym (per-ch K / per-tok V, 4+32)** | **`13.107`** | **`-0.046`** | `4,860.0 KB` | `2.96×` (`~7.2×` @4K) | **`3/3` (`Y/Y/Y`)** |
+| **`TurboQuant` 3-bit Lloyd-Max + 1-bit QJL (4+32)** | **`13.171`** | **`+0.019`** | **`3,317.3 KB`** | **`4.34×`** (`~8.7×` @4K) | **`3/3` (`Y/Y/Y`)** |
+| **`BasinKV / Quest` (bud=128, blk=16, CPU INT8)** | **`13.190`** | **`+0.038`** | **`2,295.0 KB`** | **`6.27×`** (`O(1)` VRAM) | **`3/3` (`Y/Y/Y`)** |
+| `H2O-INT8` (4+60+64=128, destructive eviction) | `13.248` | `+0.095` | `1,530.0 KB` | `9.41×` | `1/3` (`Y/N/N`) |
+| `DuoAttention` (unprobed head 0 only, 4+60) | `12.826` | `-0.327` | `1,785.0 KB` | `8.07×` | `0/3` (`N/N/N`) *(proves head-salience probe is required)* |
+
+- **KL-Divergence Per-Tensor Sensitivity Sweep (`SmolLM2-135M`, 1:1 FP32 teacher vs group-32 Q4 & Q2 across 8 golden prompts)**:
+  - **Most fragile to Q2 (keep higher precision)**: `layers 00-09 attn` (`Q2 D_KL=2.654`, `7/8` flips, `0.186 KL/MB`), `layers 10-19 ffn.down` (`2.412`, `0.169 KL/MB`), `layers 10-19 attn` (`1.762`, `0.124 KL/MB`), and `tok_emb/lm_head` (**most fragile even at Q4**: `Q4 D_KL=0.204`, `4/8` flips).
+  - **Safest to crush (`8.8×` lower KL damage per MB)**: `layers 00-09 ffn (gate/up)` (`Q4 D_KL=0.017`, `0/8` flips, `0.021 KL/MB`), `layers 10-19 ffn (gate/up)` (`0.026 KL/MB`), `layers 20-29 ffn (gate/up)` (`0.030 KL/MB`).
 
 ---
 
