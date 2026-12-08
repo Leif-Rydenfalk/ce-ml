@@ -102,13 +102,15 @@ fn fake_quant_group32(src: &[f32], bits: u32) -> Vec<f32> {
 /// 2. Feeds the question tokens 1-by-1 (`t_q == 1`) so EVERY question token genuinely queries the
 ///    compressed/evicted/offloaded KV cache via `decode_attend` (zero prefill shortcut!).
 /// 3. Greedily decodes 12 answer tokens and checks whether `"7391"` is retrieved accurately.
-fn eval_needle_strict_decode(
+fn eval_needle_strict_decode_with_cache<F>(
     model: &TransformerLM,
     tok: &HfBpeTokenizer,
-    device: &Device,
-    kind: KvCacheKind,
+    make_cache: F,
     needle_pos_frac: f32,
-) -> Result<bool> {
+) -> Result<bool>
+where
+    F: Fn() -> SmartKvCache,
+{
     let filler = "The quiet river flowed past green meadows where small birds sang each morning. \
                   Clouds drifted slowly above the wooden bridge near the old stone mill. ";
     let needle = "IMPORTANT FACT: The secret vault passkey is 7391. ";
@@ -136,7 +138,7 @@ fn eval_needle_strict_decode(
     let vocab = model.config.vocab_size;
 
     no_grad(|| {
-        let mut cache = model.new_smart_cache(kind, 1, device);
+        let mut cache = make_cache();
         // 1. Prefill haystack only
         let _ = model.forward_with_smart_cache(&hay_ids, 1, hay_ids.len(), &mut cache)?;
         // 2. Feed question tokens 1-by-1 through decode_attend so cache compression/eviction is truly tested!
@@ -160,6 +162,180 @@ fn eval_needle_strict_decode(
         let ans = tok.decode(&generated);
         Ok(ans.contains("7391"))
     })
+}
+
+fn eval_needle_strict_decode(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    device: &Device,
+    kind: KvCacheKind,
+    needle_pos_frac: f32,
+) -> Result<bool> {
+    eval_needle_strict_decode_with_cache(
+        model,
+        tok,
+        || model.new_smart_cache(kind, 1, device),
+        needle_pos_frac,
+    )
+}
+
+/// **Calibrated DuoAttention Retrieval-Head Probe Ablation (`ce-lab duo-probe`)**:
+/// Proves the exact effect of 1-pass Retrieval-Head Probing (zero retraining, zero test leakage)
+/// against unprobed head-0 selection at identical VRAM budgets!
+pub fn run_duo_probe_bench(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    valid_path: &Path,
+    device: &Device,
+) -> Result<()> {
+    let vocab = model.config.vocab_size;
+    println!("\n====================================================================================================================");
+    println!("  DUOATTENTION RETRIEVAL-HEAD CALIBRATION PROBE ABLATION on Pretrained SmolLM2-135M ({})", device.name());
+    println!("====================================================================================================================");
+
+    // Strictly separate calibration sequence (different topic & number "4829" -> zero NIAH leakage!)
+    let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";
+    let cal_before = "<|im_start|>system\nAnswer concisely from the log.<|im_end|>\n<|im_start|>user\nArchive note: ";
+    let cal_needle = "project beacon code is 4829. ";
+    let cal_after = format!(
+        "{}\nWhat is the project beacon code?<|im_end|>\n<|im_start|>assistant\nThe project beacon code is 4829",
+        cal_filler.repeat(10)
+    );
+    let before_len = tok.encode(cal_before).len();
+    let needle_end = tok.encode(&format!("{cal_before}{cal_needle}")).len();
+    let cal_ids = tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
+    let t_cal = Instant::now();
+    let (mask_33, scores) =
+        no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, before_len..needle_end, 0.333))?;
+    let cal_ms = t_cal.elapsed().as_secs_f64() * 1000.0;
+
+    // Build top-50% & top-67% masks from the EXACT same 1-pass scores!
+    let make_mask = |keep_frac: f32| -> Vec<Vec<bool>> {
+        let mut flat: Vec<(usize, usize, f32)> = Vec::new();
+        for (li, row) in scores.iter().enumerate() {
+            for (hkv, &sc) in row.iter().enumerate() {
+                flat.push((li, hkv, sc));
+            }
+        }
+        flat.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let n_keep = ((flat.len() as f32 * keep_frac).round() as usize).clamp(1, flat.len());
+        let mut m = vec![vec![false; model.config.n_kv_heads]; model.blocks.len()];
+        for &(li, hkv, _) in flat.iter().take(n_keep) {
+            m[li][hkv] = true;
+        }
+        m
+    };
+    let mask_50 = make_mask(0.50);
+    let mask_67 = make_mask(0.667);
+
+    let mut ranked: Vec<(usize, usize, f32)> = Vec::new();
+    for (li, row) in scores.iter().enumerate() {
+        for (hkv, &sc) in row.iter().enumerate() {
+            ranked.push((li, hkv, sc));
+        }
+    }
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    println!(
+        "  1-Pass Retrieval Probe ({} cal tokens) finished in {:.1} ms | Top-10 Retrieval KV Heads (L, h_kv -> distant attn mass):",
+        cal_ids.len(),
+        cal_ms
+    );
+    print!("   ");
+    for (li, hkv, sc) in ranked.iter().take(10) {
+        print!(" (L{li:02}.h{hkv}={sc:.3})");
+    }
+    println!("\n");
+
+    let text = fs::read_to_string(valid_path)?;
+    let mut tokens = tok.encode(&text[..text.len().min(3500)]);
+    let ctx_len = 256usize;
+    let eval_len = 64usize;
+    tokens.truncate(ctx_len + eval_len + 1);
+
+    let cases: Vec<(&str, Box<dyn Fn() -> SmartKvCache>)> = vec![
+        (
+            "PreallocFlash (FP32 exact)",
+            Box::new(|| model.new_smart_cache(KvCacheKind::PreallocFlash { capacity: 512 }, 1, device)),
+        ),
+        (
+            "DuoAttn unprobed head-0 (33%)",
+            Box::new(|| {
+                model.new_smart_cache(
+                    KvCacheKind::DuoAttention {
+                        sink_len: 4,
+                        recent_len: 60,
+                        retrieval_heads: 1,
+                    },
+                    1,
+                    device,
+                )
+            }),
+        ),
+        (
+            "DuoAttn PROBED top-33% (30/90)",
+            Box::new(|| model.new_duo_probed_cache(4, 60, &mask_33)),
+        ),
+        (
+            "DuoAttn PROBED top-50% (45/90)",
+            Box::new(|| model.new_duo_probed_cache(4, 60, &mask_50)),
+        ),
+        (
+            "DuoAttn PROBED top-67% (60/90)",
+            Box::new(|| model.new_duo_probed_cache(4, 60, &mask_67)),
+        ),
+    ];
+
+    println!(
+        "  {:<32} | {:>9} | {:>9} | {:>10} | {:>8} | {:>20}",
+        "DuoAttention Configuration", "Unseen PPL", "Delta PPL", "KV VRAM", "Comp vsF32", "Strict NIAH (E/M/L)"
+    );
+    println!("  {}", "-".repeat(106));
+
+    let mut base_ppl = 0.0f64;
+    let mut base_vram = 1.0f64;
+    for (idx, (name, make_cache)) in cases.iter().enumerate() {
+        let (ppl, vram_kb) = no_grad(|| -> Result<(f64, f64)> {
+            let mut cache = make_cache();
+            let _ = model.forward_with_smart_cache(&tokens[..ctx_len], 1, ctx_len, &mut cache)?;
+            let mut nll = 0.0f64;
+            for i in 0..eval_len {
+                let cur = tokens[ctx_len - 1 + i];
+                let tgt = tokens[ctx_len + i] as usize;
+                let out = model.forward_with_smart_cache(&[cur], 1, 1, &mut cache)?.to_vec()?;
+                nll -= log_softmax_prob(&out[..vocab], tgt);
+            }
+            Ok((
+                (nll / eval_len as f64).exp(),
+                cache.active_vram_bytes() as f64 / 1024.0,
+            ))
+        })?;
+        if idx == 0 {
+            base_ppl = ppl;
+            base_vram = vram_kb.max(1.0);
+        }
+        let n_e = eval_needle_strict_decode_with_cache(model, tok, || make_cache(), 0.05)?;
+        let n_m = eval_needle_strict_decode_with_cache(model, tok, || make_cache(), 0.50)?;
+        let n_l = eval_needle_strict_decode_with_cache(model, tok, || make_cache(), 0.90)?;
+        let hits = [n_e, n_m, n_l].iter().filter(|&&b| b).count();
+        let niah_s = format!(
+            "{}/3 ({}/{}/{})",
+            hits,
+            if n_e { "Y" } else { "N" },
+            if n_m { "Y" } else { "N" },
+            if n_l { "Y" } else { "N" },
+        );
+        println!(
+            "  {:<32} | {:>9.3} | {:>+9.3} | {:>7.1} KB | {:>7.2}x   | {:>20}",
+            name,
+            ppl,
+            ppl - base_ppl,
+            vram_kb,
+            base_vram / vram_kb.max(0.1),
+            niah_s
+        );
+    }
+    println!("====================================================================================================================\n");
+    Ok(())
 }
 
 pub fn run_kv_sota_suite(

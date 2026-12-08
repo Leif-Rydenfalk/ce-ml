@@ -292,6 +292,142 @@ impl TransformerLM {
         )
     }
 
+    /// Construct a calibrated DuoAttention `SmartKvCache` using per-layer retrieval masks returned by
+    /// `probe_duo_retrieval_heads`.
+    pub fn new_duo_probed_cache(
+        &self,
+        sink_len: usize,
+        recent_len: usize,
+        retrieval_masks: &[Vec<bool>],
+    ) -> crate::kv_cache::SmartKvCache {
+        crate::kv_cache::SmartKvCache::new_duo_probed(
+            sink_len,
+            recent_len,
+            retrieval_masks,
+            self.config.head_dim(),
+        )
+    }
+
+    /// **DuoAttention Retrieval-Head Calibration Probe (zero retraining!)**:
+    /// Runs ONE single forward pass on `probe_tokens` and scores every `(layer, h_kv)` head by its
+    /// peak attention mass placed on the calibration target span `target_span` (e.g. a distant code
+    /// inside a calibration prompt) during the last `query_tail` answer-query tokens.
+    /// Scoring specifically on the retrieval target (rather than diffuse filler mass) isolates the
+    /// true upper-layer induction/copying heads! Returns `(masks, scores)`.
+    pub fn probe_duo_retrieval_heads(
+        &self,
+        probe_tokens: &[u32],
+        query_tail: usize,
+        target_span: std::ops::Range<usize>,
+        keep_frac: f32,
+    ) -> Result<(Vec<Vec<bool>>, Vec<Vec<f32>>)> {
+        let t = probe_tokens.len();
+        let n_layers = self.blocks.len();
+        let h_q = self.config.n_heads;
+        let h_kv = self.config.n_kv_heads;
+        let d = self.config.head_dim();
+        let n_rep = h_q / h_kv;
+        let scale = 1.0 / (d as f32).sqrt();
+        let tail_start = t.saturating_sub(query_tail.max(1));
+        let span_s = target_span.start.min(t);
+        let span_e = target_span.end.min(t);
+
+        let mut x = self
+            .tok_emb
+            .forward_ids(probe_tokens, Shape::new(vec![1, t]))?;
+        if let Some(pos_emb) = &self.pos_emb {
+            let positions: Vec<u32> = (0..t).map(|p| p as u32).collect();
+            let pe = pos_emb.forward_ids(&positions, Shape::new(vec![1, t]))?;
+            x = x.add(&pe)?;
+        }
+
+        let mut scores_per_layer = vec![vec![0.0f32; h_kv]; n_layers];
+
+        for (li, block) in self.blocks.iter().enumerate() {
+            let h_in = if block.pre_norm {
+                block.norm1.forward(x.clone())?
+            } else {
+                x.clone()
+            };
+            let attn = &block.attn;
+            let mut q = attn
+                .q_proj
+                .forward(h_in.clone())?
+                .reshape_exact([1, t, h_q, d])?
+                .permute(&[0, 2, 1, 3])?;
+            let mut k = attn
+                .k_proj
+                .forward(h_in.clone())?
+                .reshape_exact([1, t, h_kv, d])?
+                .permute(&[0, 2, 1, 3])?;
+            let v = attn
+                .v_proj
+                .forward(h_in)?
+                .reshape_exact([1, t, h_kv, d])?
+                .permute(&[0, 2, 1, 3])?;
+            if let Some(rope) = &attn.rope {
+                q = rope.apply(&q, 0)?;
+                k = rope.apply(&k, 0)?;
+            }
+            let k_exp = k.repeat_kv(n_rep)?;
+            let v_exp = v.repeat_kv(n_rep)?;
+            let probs = q.matmul_t(&k_exp)?.scale(scale)?.causal_softmax(0)?;
+
+            // Read ONLY the tail query rows `[1, H_q, query_tail, T]` and take max attention mass
+            // across GQA query heads onto the calibration needle span!
+            let tail_len = t - tail_start;
+            let tail_probs = probs.slice(2, tail_start, tail_len)?.to_vec()?;
+            for hq in 0..h_q {
+                let hkv = hq / n_rep;
+                let mut peak_mass = 0.0f32;
+                for qi in 0..tail_len {
+                    let row_off = (hq * tail_len + qi) * t;
+                    let mut m = 0.0f32;
+                    for j in span_s..span_e {
+                        m += tail_probs[row_off + j];
+                    }
+                    if m > peak_mass {
+                        peak_mass = m;
+                    }
+                }
+                if peak_mass > scores_per_layer[li][hkv] {
+                    scores_per_layer[li][hkv] = peak_mass;
+                }
+            }
+
+            let ctx = probs
+                .matmul(&v_exp)?
+                .permute(&[0, 2, 1, 3])?
+                .reshape_exact([1, t, self.config.d_model])?;
+            let attn_out = attn.o_proj.forward(ctx)?;
+            x = if block.pre_norm {
+                let x1 = x.add(&attn_out)?;
+                let h2 = block.norm2.forward(x1.clone())?;
+                let h2 = block.ffn.forward(h2)?;
+                x1.add(&h2)?
+            } else {
+                let x1 = block.norm1.forward(x.add(&attn_out)?)?;
+                let h2 = block.ffn.forward(x1.clone())?;
+                block.norm2.forward(x1.add(&h2)?)?
+            };
+        }
+
+        // Globally rank all (layer, h_kv) heads and mark top `keep_frac` as Retrieval Heads
+        let mut flat: Vec<(usize, usize, f32)> = Vec::with_capacity(n_layers * h_kv);
+        for (li, row) in scores_per_layer.iter().enumerate() {
+            for (hkv, &sc) in row.iter().enumerate() {
+                flat.push((li, hkv, sc));
+            }
+        }
+        flat.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let n_keep = ((flat.len() as f32 * keep_frac).round() as usize).clamp(1, flat.len());
+        let mut masks = vec![vec![false; h_kv]; n_layers];
+        for &(li, hkv, _) in flat.iter().take(n_keep) {
+            masks[li][hkv] = true;
+        }
+        Ok((masks, scores_per_layer))
+    }
+
     /// Forward pass using any `SmartKvCache` variant (PreallocFlash, SlidingSink, QuantizedInt8, Paged).
     pub fn forward_with_smart_cache(
         &self,

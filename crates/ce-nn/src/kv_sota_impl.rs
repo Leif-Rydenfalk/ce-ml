@@ -766,10 +766,9 @@ pub struct DuoAttentionLayer {
     pub d: usize,
     pub sink_len: usize,
     pub recent_len: usize,
-    pub retrieval_heads: usize,
+    /// Per-KV-head mask: `true` = Retrieval Head (full INT8 history), `false` = Streaming Head (O(1) sink+recent).
+    pub retrieval_mask: Vec<bool>,
     pub seq_len: usize,
-    // Retrieval heads [0..retrieval_heads] store full INT8 history;
-    // Streaming heads [retrieval_heads..h_kv] store only sink + recent_len INT8 tokens!
     k_q: Vec<Vec<i8>>,
     k_sc: Vec<Vec<f32>>,
     v_q: Vec<Vec<i8>>,
@@ -778,12 +777,25 @@ pub struct DuoAttentionLayer {
 
 impl DuoAttentionLayer {
     pub fn new(h_kv: usize, d: usize, sink_len: usize, recent_len: usize, retrieval_heads: usize) -> Self {
+        let n_ret = retrieval_heads.clamp(0, h_kv);
+        let mask: Vec<bool> = (0..h_kv).map(|h| h < n_ret).collect();
+        Self::new_with_mask(h_kv, d, sink_len, recent_len, mask)
+    }
+
+    pub fn new_with_mask(
+        h_kv: usize,
+        d: usize,
+        sink_len: usize,
+        recent_len: usize,
+        mut retrieval_mask: Vec<bool>,
+    ) -> Self {
+        retrieval_mask.resize(h_kv, false);
         Self {
             h_kv,
             d,
             sink_len,
             recent_len,
-            retrieval_heads: retrieval_heads.clamp(1, h_kv),
+            retrieval_mask,
             seq_len: 0,
             k_q: vec![Vec::new(); h_kv],
             k_sc: vec![Vec::new(); h_kv],
@@ -822,7 +834,7 @@ impl DuoAttentionLayer {
                     self.v_q[h].push((vr[j] / vs).round().clamp(-127.0, 127.0) as i8);
                 }
                 // Streaming heads evict oldest non-sink token once over `sink_len + recent_len`
-                if h >= self.retrieval_heads && self.k_sc[h].len() > stream_cap {
+                if !self.retrieval_mask[h] && self.k_sc[h].len() > stream_cap {
                     let drop_idx = self.sink_len;
                     self.k_sc[h].remove(drop_idx);
                     self.v_sc[h].remove(drop_idx);

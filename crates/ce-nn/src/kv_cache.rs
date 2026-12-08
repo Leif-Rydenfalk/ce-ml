@@ -1056,6 +1056,40 @@ impl SmartKvCache {
         Self { kind, layers }
     }
 
+    /// Construct a calibrated DuoAttention cache with per-layer, per-KV-head retrieval masks!
+    pub fn new_duo_probed(
+        sink_len: usize,
+        recent_len: usize,
+        retrieval_masks: &[Vec<bool>],
+        head_dim: usize,
+    ) -> Self {
+        let h_kv = retrieval_masks.first().map(|m| m.len()).unwrap_or(1);
+        let total_ret: usize = retrieval_masks
+            .iter()
+            .map(|m| m.iter().filter(|&&b| b).count())
+            .sum();
+        let layers = retrieval_masks
+            .iter()
+            .map(|mask| {
+                SmartLayerKvCache::DuoAttention(DuoAttentionLayer::new_with_mask(
+                    h_kv,
+                    head_dim,
+                    sink_len,
+                    recent_len,
+                    mask.clone(),
+                ))
+            })
+            .collect();
+        Self {
+            kind: KvCacheKind::DuoAttention {
+                sink_len,
+                recent_len,
+                retrieval_heads: total_ret,
+            },
+            layers,
+        }
+    }
+
     /// Fork a pre-populated prefix cache for a new parallel agent slot (bit-exact, GPU-to-GPU DMA!).
     pub fn fork_prefix(&self, device: &Device) -> Result<Self> {
         let mut layers = Vec::with_capacity(self.layers.len());
