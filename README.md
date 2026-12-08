@@ -231,8 +231,10 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 | **`BasinKV / Quest` (bud=128, blk=16, CPU INT8)** | **`13.190`** | **`+0.038`** | **`2,295.0 KB`** | **`6.27×`** (`O(1)` VRAM) | **`3/3` (`Y/Y/Y`)** |
 | `H2O-INT8` (4+60+64=128, destructive eviction) | `13.248` | `+0.095` | `1,530.0 KB` | `9.41×` | `1/3` (`Y/N/N`) |
 | `DuoAttention` unprobed head-0 (33%, 4+60) | `12.826` | `-0.327` | `1,785.0 KB` | `8.07×` | `0/3` (`N/N/N`) |
-| **`DuoAttention` Needle-Probed top-33% (30/90, 4+60)** | **`12.995`** | **`-0.157`** | **`1,785.0 KB`** | **`8.07×`** (`~11.5×` @4K) | **`3/3` (`Y/Y/Y`)** |
+| **`DuoAttention` Needle-Probed top-33% (30/90, 4+60)** | **`12.995`** | **`-0.157`** | **`1,785.0 KB`** | **`8.07×`** (`~11.0×` @4K) | **`3/3` (`Y/Y/Y`)** |
 | **`DuoAttention` Needle-Probed top-50% (45/90, 4+60)** | **`12.531`** | **`-0.621`** | **`2,295.0 KB`** | **`6.27×`** | **`3/3` (`Y/Y/Y`)** |
+| **`Duo + TurboQuant` Stacked (33% 3b+QJL, 4+32)** | **`13.196`** | **`+0.044`** | **`2,185.8 KB`** | **`6.59×`** (**`18.2×`** @4K, **`21.5×`** @32K) | **`3/3` (`Y/Y/Y`)** |
+| **`Duo + TurboQuant` Stacked (50% 3b+QJL, 4+32)** | **`13.188`** | **`+0.036`** | **`2,468.7 KB`** | **`5.83×`** (**`12.6×`** @4K) | **`3/3` (`Y/Y/Y`)** |
 
 *(Needle-targeted 1-pass calibration on a separate `"4829"` prompt in `2.97s`—zero overlap with the unseen `"7391"` NIAH test—isolated `SmolLM2-135M`'s real induction heads [`L18.h2=0.990`, `L17.h1=0.990`, `L14.h1=0.987`, `L07.h2=0.965`, `L20.h1=0.950`], flipping DuoAttention from `0/3` → **`3/3` NIAH** at the exact same `1,785 KB` / `8.07×` VRAM budget. Note: scoring by naive total distant filler mass ranked diffuse early-layer heads `L03–L08` and still scored `0/3`, confirming why needle-targeted probing is essential.)*
 

@@ -283,6 +283,14 @@ pub fn run_duo_probe_bench(
             "DuoAttn PROBED top-67% (60/90)",
             Box::new(|| model.new_duo_probed_cache(4, 60, &mask_67)),
         ),
+        (
+            "Duo+TurboQuant 3b+QJL (33%,4+32)",
+            Box::new(|| model.new_duo_turboquant_probed_cache(4, 32, &mask_33)),
+        ),
+        (
+            "Duo+TurboQuant 3b+QJL (50%,4+32)",
+            Box::new(|| model.new_duo_turboquant_probed_cache(4, 32, &mask_50)),
+        ),
     ];
 
     println!(

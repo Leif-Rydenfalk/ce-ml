@@ -1090,6 +1090,37 @@ impl SmartKvCache {
         }
     }
 
+    /// Construct a stacked **DuoAttention + TurboQuant (3-bit Lloyd-Max + 1-bit QJL)** cache:
+    /// Calibrated Retrieval Heads archive history at ~3.5 bits/val (WHT + Lloyd-Max + QJL),
+    /// while Streaming Heads stay O(1) sink+recent!
+    pub fn new_duo_turboquant_probed(
+        sink_len: usize,
+        recent_len: usize,
+        retrieval_masks: &[Vec<bool>],
+        head_dim: usize,
+    ) -> Self {
+        let h_kv = retrieval_masks.first().map(|m| m.len()).unwrap_or(1);
+        let layers = retrieval_masks
+            .iter()
+            .map(|mask| {
+                SmartLayerKvCache::TurboQuantQjl(TurboQuantLayer::new_duo_probed(
+                    h_kv,
+                    head_dim,
+                    sink_len,
+                    recent_len,
+                    mask.clone(),
+                ))
+            })
+            .collect();
+        Self {
+            kind: KvCacheKind::TurboQuantQjl {
+                sink_len,
+                recent_len,
+            },
+            layers,
+        }
+    }
+
     /// Fork a pre-populated prefix cache for a new parallel agent slot (bit-exact, GPU-to-GPU DMA!).
     pub fn fork_prefix(&self, device: &Device) -> Result<Self> {
         let mut layers = Vec::with_capacity(self.layers.len());

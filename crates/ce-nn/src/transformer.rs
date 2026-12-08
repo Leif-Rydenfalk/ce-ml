@@ -308,6 +308,21 @@ impl TransformerLM {
         )
     }
 
+    /// Construct a stacked **DuoAttention + TurboQuant (3b+QJL)** `SmartKvCache` from calibrated masks.
+    pub fn new_duo_turboquant_probed_cache(
+        &self,
+        sink_len: usize,
+        recent_len: usize,
+        retrieval_masks: &[Vec<bool>],
+    ) -> crate::kv_cache::SmartKvCache {
+        crate::kv_cache::SmartKvCache::new_duo_turboquant_probed(
+            sink_len,
+            recent_len,
+            retrieval_masks,
+            self.config.head_dim(),
+        )
+    }
+
     /// **DuoAttention Retrieval-Head Calibration Probe (zero retraining!)**:
     /// Runs ONE single forward pass on `probe_tokens` and scores every `(layer, h_kv)` head by its
     /// peak attention mass placed on the calibration target span `target_span` (e.g. a distant code

@@ -343,6 +343,9 @@ pub struct TurboQuantLayer {
     pub d: usize,
     pub sink_len: usize,
     pub recent_len: usize,
+    /// Optional DuoAttention head mask: `None` = all heads archive with 3b+QJL;
+    /// `Some(mask)` = Retrieval heads (`true`) archive with 3b+QJL, Streaming heads (`false`) stay O(1) sink+recent!
+    pub retrieval_mask: Option<Vec<bool>>,
     pub seq_len: usize,
     sink_k: Vec<Vec<f32>>,
     sink_v: Vec<Vec<f32>>,
@@ -358,6 +361,30 @@ impl TurboQuantLayer {
             d,
             sink_len,
             recent_len,
+            retrieval_mask: None,
+            seq_len: 0,
+            sink_k: vec![Vec::new(); h_kv],
+            sink_v: vec![Vec::new(); h_kv],
+            recent_k: vec![Vec::new(); h_kv],
+            recent_v: vec![Vec::new(); h_kv],
+            archived: vec![Vec::new(); h_kv],
+        }
+    }
+
+    pub fn new_duo_probed(
+        h_kv: usize,
+        d: usize,
+        sink_len: usize,
+        recent_len: usize,
+        mut retrieval_mask: Vec<bool>,
+    ) -> Self {
+        retrieval_mask.resize(h_kv, false);
+        Self {
+            h_kv,
+            d,
+            sink_len,
+            recent_len,
+            retrieval_mask: Some(retrieval_mask),
             seq_len: 0,
             sink_k: vec![Vec::new(); h_kv],
             sink_v: vec![Vec::new(); h_kv],
@@ -448,7 +475,14 @@ impl TurboQuantLayer {
                     while self.recent_k[h].len() > self.recent_len * d {
                         let old_k: Vec<f32> = self.recent_k[h].drain(0..d).collect();
                         let old_v: Vec<f32> = self.recent_v[h].drain(0..d).collect();
-                        self.archived[h].push(Self::compress_token(&old_k, &old_v));
+                        let is_retrieval = self
+                            .retrieval_mask
+                            .as_ref()
+                            .map(|m| m[h])
+                            .unwrap_or(true);
+                        if is_retrieval {
+                            self.archived[h].push(Self::compress_token(&old_k, &old_v));
+                        }
                     }
                 }
             }
