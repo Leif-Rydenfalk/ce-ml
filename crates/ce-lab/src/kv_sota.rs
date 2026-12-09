@@ -719,17 +719,17 @@ pub fn run_basin_long_ctx_bench(
     let (duo_mask, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.333))?;
     let (duo_mask_50, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.50))?;
 
-    println!("\n==================================================================================================================================");
+    println!("\n============================================================================================================================================");
     println!(
-        "  LONG-CONTEXT ({prefill_len}+{eval_len} tok) BASINKV/OASISKV (WHT-INT4) vs TURBOQUANT-GPU (4b V) SHOOTOUT ({})",
+        "  LONG-CONTEXT ({prefill_len}+{eval_len} tok) BASINKV-GPU (WHT-INT4 SLAB) vs TURBOQUANT-GPU (4b V) SHOOTOUT ({})",
         device.name()
     );
-    println!("==================================================================================================================================");
+    println!("============================================================================================================================================");
     println!(
-        "  {:<32} | {:>8} | {:>8} | {:>10} | {:>7} | {:>10} | {:>10} | {:>16}",
-        "KV Engine", "PPL", "dPPL", "VRAM", "Saved", "RAM Offld", "Page Hit%", "1K NIAH (E/M/L)"
+        "  {:<32} | {:>7} | {:>7} | {:>7} | {:>10} | {:>7} | {:>10} | {:>8} | {:>16}",
+        "KV Engine", "PPL", "dPPL", "tok/s", "VRAM", "Saved", "RAM Offld", "Hit%", "1K NIAH (E/M/L)"
     );
-    println!("  {}", "-".repeat(124));
+    println!("  {}", "-".repeat(134));
 
     let dev = device.clone();
     let engines: Vec<(&str, Box<dyn Fn() -> SmartKvCache>)> = vec![
@@ -820,11 +820,13 @@ pub fn run_basin_long_ctx_bench(
     let mut base_vram = 1.0f64;
 
     for (idx, (name, make_cache)) in engines.iter().enumerate() {
-        let (ppl, vram_kb, ram_kb, hit_pct_str) = no_grad(|| -> Result<(f64, f64, f64, String)> {
+        let (ppl, tps, vram_kb, ram_kb, hit_pct_str) = no_grad(|| -> Result<(f64, f64, f64, f64, String)> {
             let mut cache = make_cache();
             let mut last = model
                 .forward_with_smart_cache_last(&all_ids[..prefill_len], 1, prefill_len, &mut cache)?
                 .to_vec()?;
+            device.sync();
+            let t_dec = Instant::now();
             let mut nll = 0.0f64;
             for step in 0..eval_len {
                 let target = all_ids[prefill_len + step] as usize;
@@ -839,6 +841,8 @@ pub fn run_basin_long_ctx_bench(
                         .to_vec()?;
                 }
             }
+            device.sync();
+            let dt = t_dec.elapsed().as_secs_f64().max(1e-6);
             let (hits, fetches) = cache.basin_page_cache_stats();
             let hit_s = if hits + fetches > 0 {
                 format!("{:.1}%", 100.0 * hits as f64 / (hits + fetches) as f64)
@@ -847,6 +851,7 @@ pub fn run_basin_long_ctx_bench(
             };
             Ok((
                 (nll / eval_len as f64).exp(),
+                (eval_len.saturating_sub(1)) as f64 / dt,
                 cache.active_vram_bytes() as f64 / 1024.0,
                 cache.host_ram_bytes() as f64 / 1024.0,
                 hit_s,
@@ -873,10 +878,11 @@ pub fn run_basin_long_ctx_bench(
             "         -".to_string()
         };
         println!(
-            "  {:<32} | {:>8.3} | {:>+8.3} | {:>7.1} KB | {:>6.2}x | {:>10} | {:>10} | {:>16}",
+            "  {:<32} | {:>7.3} | {:>+7.3} | {:>7.1} | {:>7.1} KB | {:>6.2}x | {:>10} | {:>8} | {:>16}",
             name,
             ppl,
             ppl - base_ppl,
+            tps,
             vram_kb,
             base_vram / vram_kb.max(0.1),
             ram_s,
@@ -884,7 +890,7 @@ pub fn run_basin_long_ctx_bench(
             niah_s
         );
     }
-    println!("==================================================================================================================================\n");
+    println!("============================================================================================================================================\n");
     Ok(())
 }
 

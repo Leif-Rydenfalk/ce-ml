@@ -61,6 +61,24 @@ impl DeviceF32Buf {
             Self::Gpu(b) => b.len * 4,
         }
     }
+
+    /// Write an `f32` slice at element offset `elem_offset` (works on both CPU and GPU).
+    pub fn write_slice_at(&mut self, elem_offset: usize, data: &[f32], device: &Device) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match (self, device) {
+            (Self::Cpu(v), _) => {
+                v[elem_offset..elem_offset + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+            (Self::Gpu(b), Device::Gpu(ctx)) => {
+                ctx.write_f32_at(b, elem_offset, data);
+                Ok(())
+            }
+            _ => Err(TensorError::DeviceMismatch("kv_buf".into(), device.name())),
+        }
+    }
 }
 
 /// Mutable device-resident `u32` buffer for packed INT8 quantized KV slabs and page tables.
@@ -109,6 +127,24 @@ impl DeviceU32Buf {
         match self {
             Self::Cpu(v) => v.len() * 4,
             Self::Gpu(b) => b.len * 4,
+        }
+    }
+
+    /// Write a `u32` slice at element offset `elem_offset` (works on both CPU and GPU).
+    pub fn write_slice_at(&mut self, elem_offset: usize, data: &[u32], device: &Device) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        match (self, device) {
+            (Self::Cpu(v), _) => {
+                v[elem_offset..elem_offset + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+            (Self::Gpu(b), Device::Gpu(ctx)) => {
+                ctx.write_u32_at(b, elem_offset, data);
+                Ok(())
+            }
+            _ => Err(TensorError::DeviceMismatch("kv_buf".into(), device.name())),
         }
     }
 }
@@ -1624,6 +1660,94 @@ pub fn flash_decode_attn_turboquant(
         _ => Err(TensorError::DeviceMismatch(
             "q".into(),
             "turboquant_cache".into(),
+        )),
+    }
+}
+
+// ── 7. Fused GPU BasinKV / OasisKV WHT-INT4 Hot-Slab Flash-Decode ───────────
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashDecodeBasinWht4Params {
+    b: u32,
+    h_q: u32,
+    h_kv: u32,
+    d: u32,
+    d8: u32,
+    exact_cap: u32,
+    n_exact: u32,
+    hot_cap: u32,
+    n_hot: u32,
+    scale: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+/// Fused GPU BasinKV / OasisKV Flash-Decode Attention over bounded exact FP32 sinks+recent
+/// (`exact_kv`) + bounded `O(1)` GPU hot-page slab of WHT-INT4 packed cold blocks (`hot_kv_q4`, `hot_kv_sc`).
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_attn_basin_wht4(
+    q: &Tensor,
+    exact_kv: &DeviceF32Buf,
+    hot_kv_q4: &DeviceU32Buf,
+    hot_kv_sc: &DeviceF32Buf,
+    b: usize,
+    h_q: usize,
+    h_kv: usize,
+    d: usize,
+    exact_cap: usize,
+    n_exact: usize,
+    hot_cap: usize,
+    n_hot: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    let d8 = d / 8;
+    let q_raw = q.raw();
+    let out_shape = Shape::new(vec![b, h_q, 1, d]);
+    match (
+        &q_raw.device,
+        &q_raw.storage,
+        exact_kv,
+        hot_kv_q4,
+        hot_kv_sc,
+    ) {
+        (
+            Device::Gpu(ctx),
+            Storage::Gpu(qb),
+            DeviceF32Buf::Gpu(ekvb),
+            DeviceU32Buf::Gpu(hq4b),
+            DeviceF32Buf::Gpu(hscb),
+        ) => {
+            let out_buf = ctx.alloc_f32(b * h_q * d);
+            let params = FlashDecodeBasinWht4Params {
+                b: b as u32,
+                h_q: h_q as u32,
+                h_kv: h_kv as u32,
+                d: d as u32,
+                d8: d8 as u32,
+                exact_cap: exact_cap as u32,
+                n_exact: n_exact as u32,
+                hot_cap: hot_cap as u32,
+                n_hot: n_hot as u32,
+                scale,
+                _p0: 0,
+                _p1: 0,
+            };
+            ctx.dispatch(
+                "flash_decode_attn_basin_wht4",
+                kv_kernels::FLASH_DECODE_ATTN_BASIN_WHT4,
+                &[qb, ekvb, hq4b, hscb, &out_buf],
+                &params,
+                ((b * h_q) as u32, 1, 1),
+            );
+            Ok(Tensor::from_raw(
+                RawTensor::from_gpu_buf(out_buf, out_shape, q_raw.device.clone()),
+                false,
+            ))
+        }
+        _ => Err(TensorError::DeviceMismatch(
+            "q".into(),
+            "basin_wht4_gpu_slab".into(),
         )),
     }
 }

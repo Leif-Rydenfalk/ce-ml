@@ -9,7 +9,8 @@
 //! 4. **DuoAttention Retrieval vs Streaming Head Split** (`DuoAttentionLayer`):
 //!    Full INT8 history on Retrieval KV heads + O(1) sink+recent window on Streaming KV heads!
 
-use ce_tensor::{Result, Shape, Tensor};
+use ce_tensor::kv_ops::{self, DeviceF32Buf, DeviceU32Buf};
+use ce_tensor::{Device, Result, Shape, Tensor};
 
 // Optimal 3-bit Gaussian N(0,1) Lloyd-Max centroids (Max 1960, 8 symmetric levels)
 const LLOYD_MAX_3BIT: [f32; 8] = [
@@ -603,12 +604,26 @@ struct QuestCpuBlock {
     len: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
+struct BasinGpuSlab {
+    exact_kv: DeviceF32Buf,
+    hot_kv_q4: DeviceU32Buf,
+    hot_kv_sc: DeviceF32Buf,
+    exact_cap: usize,
+    hot_cap: usize,
+    synced_seq: usize,
+    synced_sinks: usize,
+    /// Per-KV-head GPU slab slot -> resident cold block ID (`Option<usize>`)
+    slot_block_id: Vec<Vec<Option<usize>>>,
+}
+
+#[derive(Debug, Default)]
 struct BasinHotCache {
     /// Per-KV-head hot page IDs currently resident in the bounded GPU working-set slab
     hot_pages: Vec<Vec<usize>>,
     pub vram_hits: usize,
     pub pcie_fetches: usize,
+    gpu_slab: Option<BasinGpuSlab>,
 }
 
 #[derive(Debug)]
@@ -616,8 +631,14 @@ struct SyncBasinHotCache(std::sync::Mutex<BasinHotCache>);
 
 impl Clone for SyncBasinHotCache {
     fn clone(&self) -> Self {
-        let inner = self.0.lock().unwrap().clone();
-        Self(std::sync::Mutex::new(inner))
+        let g = self.0.lock().unwrap();
+        // Do NOT clone GPU slab on fork/swap_out — lazily re-hydrates on GPU upon next decode!
+        Self(std::sync::Mutex::new(BasinHotCache {
+            hot_pages: g.hot_pages.clone(),
+            vram_hits: g.vram_hits,
+            pcie_fetches: g.pcie_fetches,
+            gpu_slab: None,
+        }))
     }
 }
 
@@ -659,6 +680,7 @@ impl BasinQuestLayer {
                 hot_pages: vec![Vec::new(); h_kv],
                 vram_hits: 0,
                 pcie_fetches: 0,
+                gpu_slab: None,
             })),
         }
     }
@@ -774,43 +796,171 @@ impl BasinQuestLayer {
 
     pub fn decode_attend(&self, q: &Tensor, h_q: usize, scale: f32) -> Result<Tensor> {
         let dev = q.device();
-        let qv = q.to_vec()?;
         let d = self.d;
         let half_d = d / 2;
+        let d8 = d / 8;
         let n_rep = h_q / self.h_kv;
+        let top_k_blocks = (self
+            .vram_budget
+            .saturating_sub(self.sink_len + self.recent_len)
+            / self.block_size)
+            .max(1);
+        let n_blocks = self.cpu_blocks.first().map(|v| v.len()).unwrap_or(0);
+
+        // 1. GQA-grouped Quest upper-bound block selection in WHT space (tiny O(n_blocks) scan!)
+        //    Only reads `q` onto CPU when cold blocks actually exist to score; otherwise zero CPU work!
+        let mut head_selected: Vec<Vec<usize>> = vec![Vec::new(); self.h_kv];
+        let mut qv_opt: Option<Vec<f32>> = None;
+        if n_blocks > 0 || !matches!(dev, Device::Gpu(_)) {
+            let qv = q.to_vec()?;
+            if n_blocks > 0 {
+                let mut q_rot = vec![0.0f32; d];
+                for hkv in 0..self.h_kv {
+                    let mut best_ub = vec![f32::NEG_INFINITY; n_blocks];
+                    for r in 0..n_rep {
+                        let hq = hkv * n_rep + r;
+                        q_rot.copy_from_slice(&qv[hq * d..(hq + 1) * d]);
+                        wht_ortho_inplace(&mut q_rot);
+                        for (bi, blk) in self.cpu_blocks[hkv].iter().enumerate() {
+                            let mut ub = 0.0f32;
+                            for j in 0..d {
+                                ub += (q_rot[j] * blk.k_rot_min[j]).max(q_rot[j] * blk.k_rot_max[j]);
+                            }
+                            if ub > best_ub[bi] {
+                                best_ub[bi] = ub;
+                            }
+                        }
+                    }
+                    let mut ranked: Vec<(usize, f32)> = best_ub.into_iter().enumerate().collect();
+                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    head_selected[hkv] = ranked.into_iter().take(top_k_blocks).map(|(i, _)| i).collect();
+                }
+            }
+            qv_opt = Some(qv);
+        }
+
+        // 2. FAST FUSED GPU WGSL PATH: Bounded O(1) GPU Hot-Page Slab + Incremental PCIe Miss Upload!
+        if matches!(dev, Device::Gpu(_)) && d.is_power_of_two() && (8..=256).contains(&d) {
+            let exact_cap = (self.sink_len + self.recent_len + self.block_size).max(1);
+            let hot_cap = (top_k_blocks * self.block_size).max(1);
+            let n_sink = self.sink_k[0].len() / d;
+            let n_rec = self.recent_k[0].len() / d;
+            let n_exact = n_sink + n_rec;
+            let n_hot = n_blocks.min(top_k_blocks) * self.block_size;
+
+            let mut hc = self.hot_cache.0.lock().unwrap();
+            if hc.gpu_slab.is_none() {
+                hc.gpu_slab = Some(BasinGpuSlab {
+                    exact_kv: DeviceF32Buf::zeros(self.h_kv * 2 * exact_cap * d, &dev),
+                    hot_kv_q4: DeviceU32Buf::zeros(self.h_kv * 2 * hot_cap * d8, &dev),
+                    hot_kv_sc: DeviceF32Buf::zeros(self.h_kv * 2 * hot_cap, &dev),
+                    exact_cap,
+                    hot_cap,
+                    synced_seq: usize::MAX,
+                    synced_sinks: 0,
+                    slot_block_id: vec![vec![None; top_k_blocks]; self.h_kv],
+                });
+            }
+
+            let mut step_hits = 0usize;
+            let mut step_fetches = 0usize;
+            let slab = hc.gpu_slab.as_mut().unwrap();
+
+            // 2a. Sync bounded exact sinks + recent window into GPU slab only when seq_len advanced
+            if slab.synced_seq != self.seq_len {
+                for hkv in 0..self.h_kv {
+                    let k_base = (hkv * 2) * slab.exact_cap * d;
+                    let v_base = (hkv * 2 + 1) * slab.exact_cap * d;
+                    if n_sink > slab.synced_sinks {
+                        slab.exact_kv.write_slice_at(k_base, &self.sink_k[hkv], &dev)?;
+                        slab.exact_kv.write_slice_at(v_base, &self.sink_v[hkv], &dev)?;
+                    }
+                    if n_rec > 0 {
+                        slab.exact_kv
+                            .write_slice_at(k_base + n_sink * d, &self.recent_k[hkv], &dev)?;
+                        slab.exact_kv
+                            .write_slice_at(v_base + n_sink * d, &self.recent_v[hkv], &dev)?;
+                    }
+                }
+                slab.synced_sinks = n_sink;
+                slab.synced_seq = self.seq_len;
+            }
+
+            // 2b. Incremental PCIe upload: ONLY upload Quest-selected blocks NOT already hot in GPU slab!
+            if n_hot > 0 {
+                let mut u32_tmp = Vec::with_capacity(self.block_size * d8);
+                for hkv in 0..self.h_kv {
+                    let sel = &head_selected[hkv];
+                    let active_slots = sel.len();
+                    for &bi in sel {
+                        if slab.slot_block_id[hkv][..active_slots].contains(&Some(bi)) {
+                            step_hits += 1;
+                            continue;
+                        }
+                        step_fetches += 1;
+                        // Pick first slot whose block is no longer in `sel` (or empty)
+                        let victim = (0..active_slots)
+                            .find(|&s| match slab.slot_block_id[hkv][s] {
+                                None => true,
+                                Some(old_bi) => !sel.contains(&old_bi),
+                            })
+                            .unwrap_or(0);
+                        slab.slot_block_id[hkv][victim] = Some(bi);
+                        let blk = &self.cpu_blocks[hkv][bi];
+                        let tok_off = victim * self.block_size;
+                        let k_tok_base = (hkv * 2) * slab.hot_cap + tok_off;
+                        let v_tok_base = (hkv * 2 + 1) * slab.hot_cap + tok_off;
+
+                        u32_tmp.clear();
+                        for c in blk.k_q4.chunks_exact(4) {
+                            u32_tmp.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                        }
+                        slab.hot_kv_q4.write_slice_at(k_tok_base * d8, &u32_tmp, &dev)?;
+                        slab.hot_kv_sc.write_slice_at(k_tok_base, &blk.k_sc, &dev)?;
+
+                        u32_tmp.clear();
+                        for c in blk.v_q4.chunks_exact(4) {
+                            u32_tmp.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                        }
+                        slab.hot_kv_q4.write_slice_at(v_tok_base * d8, &u32_tmp, &dev)?;
+                        slab.hot_kv_sc.write_slice_at(v_tok_base, &blk.v_sc, &dev)?;
+                    }
+                }
+            }
+
+            let out = kv_ops::flash_decode_attn_basin_wht4(
+                q,
+                &slab.exact_kv,
+                &slab.hot_kv_q4,
+                &slab.hot_kv_sc,
+                1,
+                h_q,
+                self.h_kv,
+                d,
+                slab.exact_cap,
+                n_exact,
+                slab.hot_cap,
+                n_hot,
+                scale,
+            )?;
+            hc.vram_hits += step_hits;
+            hc.pcie_fetches += step_fetches;
+            hc.hot_pages = head_selected;
+            return Ok(out);
+        }
+
+        // 3. CPU REFERENCE PATH (bit-consistent WHT-INT4 + GQA-grouped Quest selection)
+        let qv = qv_opt.unwrap();
         let mut out = vec![0.0f32; h_q * d];
-        let top_k_blocks = (self.vram_budget.saturating_sub(self.sink_len + self.recent_len) / self.block_size).max(1);
         let mut q_rot = vec![0.0f32; d];
         let mut v_rot_acc = vec![0.0f32; d];
-
-        let mut step_hits = 0usize;
-        let mut step_fetches = 0usize;
-        let mut head_selected: Vec<Vec<usize>> = vec![Vec::new(); self.h_kv];
 
         for hq in 0..h_q {
             let hkv = hq / n_rep;
             let q_row = &qv[hq * d..(hq + 1) * d];
             q_rot.copy_from_slice(q_row);
             wht_ortho_inplace(&mut q_rot);
-
-            // Score every offloaded WHT-INT4 CPU block with exact Quest upper bound in WHT space:
-            //   UB(q_rot, block) = sum_j max(q_rot[j] * k_rot_min[j], q_rot[j] * k_rot_max[j])
-            let mut blk_scores: Vec<(usize, f32)> = self.cpu_blocks[hkv]
-                .iter()
-                .enumerate()
-                .map(|(bi, blk)| {
-                    let mut ub = 0.0f32;
-                    for j in 0..d {
-                        ub += (q_rot[j] * blk.k_rot_min[j]).max(q_rot[j] * blk.k_rot_max[j]);
-                    }
-                    (bi, ub)
-                })
-                .collect();
-            blk_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let selected: Vec<usize> = blk_scores.into_iter().take(top_k_blocks).map(|(i, _)| i).collect();
-            if hq % n_rep == 0 {
-                head_selected[hkv] = selected.clone();
-            }
+            let selected = &head_selected[hkv];
 
             let n_sink = self.sink_k[hkv].len() / d;
             let n_rec = self.recent_k[hkv].len() / d;
@@ -820,7 +970,7 @@ impl BasinQuestLayer {
                 let ks = &self.sink_k[hkv][t * d..(t + 1) * d];
                 scores.push(q_row.iter().zip(ks.iter()).map(|(a, b)| a * b).sum::<f32>() * scale);
             }
-            for &bi in &selected {
+            for &bi in selected {
                 let blk = &self.cpu_blocks[hkv][bi];
                 for t in 0..blk.len {
                     let sc = blk.k_sc[t];
@@ -855,9 +1005,8 @@ impl BasinQuestLayer {
                 let vs = &self.sink_v[hkv][t * d..(t + 1) * d];
                 for j in 0..d { o_row[j] += p * vs[j]; }
             }
-            // Accumulate offloaded WHT-INT4 values in WHT space, then inverse WHT ONCE!
             v_rot_acc.fill(0.0);
-            for &bi in &selected {
+            for &bi in selected {
                 let blk = &self.cpu_blocks[hkv][bi];
                 for t in 0..blk.len {
                     let p = scores[idx] * inv_sum * blk.v_sc[t];
@@ -885,8 +1034,9 @@ impl BasinQuestLayer {
             }
         }
 
-        // Update bounded-VRAM hot-page cache telemetry (tracks temporal reuse across decode steps!)
         if let Ok(mut hc) = self.hot_cache.0.lock() {
+            let mut step_hits = 0usize;
+            let mut step_fetches = 0usize;
             for (hkv, sel) in head_selected.into_iter().enumerate() {
                 if sel.is_empty() { continue; }
                 let prev = &hc.hot_pages[hkv];

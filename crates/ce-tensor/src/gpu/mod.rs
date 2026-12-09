@@ -342,6 +342,81 @@ impl GpuContext {
         dst
     }
 
+    /// Write an `f32` slice into `dst` at element offset `elem_offset` via batched DMA copy
+    /// (hazard-free ordering with prior/subsequent compute dispatches, zero queue flush stall).
+    pub fn write_f32_at(&self, dst: &GpuBuffer, elem_offset: usize, data: &[f32]) {
+        if data.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        let staging = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ce-tensor-stage-f32"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+        let mut batch = self.batch.lock().unwrap();
+        let encoder = batch.encoder.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ce-tensor-batch"),
+                })
+        });
+        encoder.copy_buffer_to_buffer(
+            &staging,
+            0,
+            dst.raw(),
+            (elem_offset * 4) as u64,
+            bytes.len() as u64,
+        );
+        batch.dispatches += 1;
+        if batch.dispatches >= MAX_BATCH_DISPATCHES {
+            if let Some(enc) = batch.encoder.take() {
+                batch.dispatches = 0;
+                drop(batch);
+                self.queue.submit(Some(enc.finish()));
+            }
+        }
+    }
+
+    /// Write a `u32` slice into `dst` at element offset `elem_offset` via batched DMA copy.
+    pub fn write_u32_at(&self, dst: &GpuBuffer, elem_offset: usize, data: &[u32]) {
+        if data.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        let staging = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("ce-tensor-stage-u32"),
+                contents: bytes,
+                usage: wgpu::BufferUsages::COPY_SRC,
+            });
+        let mut batch = self.batch.lock().unwrap();
+        let encoder = batch.encoder.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ce-tensor-batch"),
+                })
+        });
+        encoder.copy_buffer_to_buffer(
+            &staging,
+            0,
+            dst.raw(),
+            (elem_offset * 4) as u64,
+            bytes.len() as u64,
+        );
+        batch.dispatches += 1;
+        if batch.dispatches >= MAX_BATCH_DISPATCHES {
+            if let Some(enc) = batch.encoder.take() {
+                batch.dispatches = 0;
+                drop(batch);
+                self.queue.submit(Some(enc.finish()));
+            }
+        }
+    }
+
     /// Record a compute dispatch into the active batched command encoder.
     pub fn dispatch<P: bytemuck::Pod>(
         &self,

@@ -1860,3 +1860,293 @@ fn main(
     }
 }
 "#;
+
+/// Fused GPU **BasinKV / OasisKV Flash-Decode Attention** over:
+/// 1. Exact FP32 sinks + recent window (`exact_kv`: `[H_kv, 2, exact_cap, D]`), and
+/// 2. Bounded `O(1)` GPU hot-page slab of **WHT-INT4 packed cold pages** (`hot_kv_q4`:
+///    `[H_kv, 2, hot_cap, d8]` where each `u32` packs 8 signed 4-bit nibbles `[-7, +7]` biased +8,
+///    plus `hot_kv_sc`: `[H_kv, 2, hot_cap]` per-token scales).
+///
+/// Uses only 5 storage buffers (well within WebGPU/Metal/Vulkan 8-buffer limit), performs
+/// collaborative WHT(q) once in shared memory, executes exact online Flash-Softmax across both
+/// exact and WHT-INT4 tiers, and applies ONE inverse WHT on accumulated rotated values!
+pub const FLASH_DECODE_ATTN_BASIN_WHT4: &str = r#"
+struct Params {
+    b: u32,
+    h_q: u32,
+    h_kv: u32,
+    d: u32,
+    d8: u32,
+    exact_cap: u32,
+    n_exact: u32,
+    hot_cap: u32,
+    n_hot: u32,
+    scale: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> exact_kv: array<f32>;
+@group(0) @binding(2) var<storage, read> hot_kv_q4: array<u32>;
+@group(0) @binding(3) var<storage, read> hot_kv_sc: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+var<workgroup> sh_q: array<f32, 256>;
+var<workgroup> sh_q_rot: array<f32, 256>;
+var<workgroup> sh_out_raw: array<f32, 256>;
+var<workgroup> sh_out_rot: array<f32, 256>;
+var<workgroup> sh_scores: array<f32, 64>;
+var<workgroup> sh_red: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let bh = wid.x;
+    let tid = lid.x;
+    if (bh >= p.b * p.h_q) { return; }
+
+    let bi = bh / p.h_q;
+    let hq = bh % p.h_q;
+    let n_rep = p.h_q / p.h_kv;
+    let hkv = hq / n_rep;
+
+    let q_off = bh * p.d;
+    let half_d = p.d / 2u;
+    let inv_sqrt_d = inverseSqrt(f32(p.d));
+
+    // 1. Load Q into sh_q & sh_q_rot, zero output accumulators
+    var di = tid;
+    while (di < p.d) {
+        let qv = q_buf[q_off + di];
+        sh_q[di] = qv;
+        sh_q_rot[di] = qv;
+        sh_out_raw[di] = 0.0;
+        sh_out_rot[di] = 0.0;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    // 2. Collaborative WHT(q) -> sh_q_rot (only needed when n_hot > 0, cheap regardless)
+    if (p.n_hot > 0u) {
+        var h: u32 = 1u;
+        while (h < p.d) {
+            var pair = tid;
+            while (pair < half_d) {
+                let blk = pair / h;
+                let off = pair % h;
+                let i0 = blk * (h * 2u) + off;
+                let i1 = i0 + h;
+                let x = sh_q_rot[i0];
+                let y = sh_q_rot[i1];
+                sh_q_rot[i0] = x + y;
+                sh_q_rot[i1] = x - y;
+                pair = pair + 64u;
+            }
+            workgroupBarrier();
+            h = h * 2u;
+        }
+        di = tid;
+        while (di < p.d) {
+            sh_q_rot[di] = sh_q_rot[di] * inv_sqrt_d;
+            di = di + 64u;
+        }
+        workgroupBarrier();
+    }
+
+    var run_max: f32 = -3.4028234e38;
+    var run_sum: f32 = 0.0;
+
+    // 3. Pass 1: Exact FP32 Sinks + Recent Window
+    let exact_k_base = ((bi * p.h_kv + hkv) * 2u) * p.exact_cap * p.d;
+    let exact_v_base = (((bi * p.h_kv + hkv) * 2u) + 1u) * p.exact_cap * p.d;
+    let exact_tiles = (p.n_exact + 63u) / 64u;
+    for (var tile: u32 = 0u; tile < exact_tiles; tile = tile + 1u) {
+        let t_start = tile * 64u;
+        let t = t_start + tid;
+        let tile_len = min(64u, p.n_exact - t_start);
+
+        var score: f32 = -3.4028234e38;
+        if (t < p.n_exact) {
+            let k_off = exact_k_base + t * p.d;
+            var dot: f32 = 0.0;
+            for (var dim: u32 = 0u; dim < p.d; dim = dim + 1u) {
+                dot = dot + sh_q[dim] * exact_kv[k_off + dim];
+            }
+            score = dot * p.scale;
+        }
+        sh_scores[tid] = score;
+        sh_red[tid] = score;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = max(sh_red[tid], sh_red[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let tile_max = sh_red[0];
+        workgroupBarrier();
+        let new_max = max(run_max, tile_max);
+        let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
+
+        var prob: f32 = 0.0;
+        if (t < p.n_exact) {
+            prob = exp(sh_scores[tid] - new_max);
+        }
+        sh_scores[tid] = prob;
+        sh_red[tid] = prob;
+        workgroupBarrier();
+
+        stride = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = sh_red[tid] + sh_red[tid + stride];
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        run_sum = run_sum * alpha + sh_red[0];
+        run_max = new_max;
+        workgroupBarrier();
+
+        di = tid;
+        while (di < p.d) {
+            var acc = sh_out_raw[di] * alpha;
+            for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
+                acc = acc + sh_scores[k] * exact_kv[exact_v_base + (t_start + k) * p.d + di];
+            }
+            sh_out_raw[di] = acc;
+            di = di + 64u;
+        }
+        workgroupBarrier();
+    }
+
+    // 4. Pass 2: Bounded O(1) GPU Hot-Page Slab (WHT-INT4 packed cold blocks selected by Quest!)
+    let hot_k_base = ((bi * p.h_kv + hkv) * 2u) * p.hot_cap;
+    let hot_v_base = (((bi * p.h_kv + hkv) * 2u) + 1u) * p.hot_cap;
+    let hot_tiles = (p.n_hot + 63u) / 64u;
+    for (var tile: u32 = 0u; tile < hot_tiles; tile = tile + 1u) {
+        let t_start = tile * 64u;
+        let t = t_start + tid;
+        let tile_len = min(64u, p.n_hot - t_start);
+
+        var score: f32 = -3.4028234e38;
+        if (t < p.n_hot) {
+            let slot_k = hot_k_base + t;
+            let k_sc = hot_kv_sc[slot_k];
+            let k_off = slot_k * p.d8;
+            var dot: f32 = 0.0;
+            for (var g: u32 = 0u; g < p.d8; g = g + 1u) {
+                let word = hot_kv_q4[k_off + g];
+                let base_d = g * 8u;
+                for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                    let qv = f32((word >> (r * 4u)) & 0xFu) - 8.0;
+                    dot = dot + sh_q_rot[base_d + r] * qv;
+                }
+            }
+            score = (dot * k_sc) * p.scale;
+        }
+        sh_scores[tid] = score;
+        sh_red[tid] = score;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = max(sh_red[tid], sh_red[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let tile_max = sh_red[0];
+        workgroupBarrier();
+        let new_max = max(run_max, tile_max);
+        let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
+
+        var prob: f32 = 0.0;
+        if (t < p.n_hot) {
+            prob = exp(sh_scores[tid] - new_max);
+        }
+        sh_scores[tid] = prob;
+        sh_red[tid] = prob;
+        workgroupBarrier();
+
+        stride = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = sh_red[tid] + sh_red[tid + stride];
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        run_sum = run_sum * alpha + sh_red[0];
+        run_max = new_max;
+        workgroupBarrier();
+
+        di = tid;
+        while (di < p.d) {
+            sh_out_raw[di] = sh_out_raw[di] * alpha;
+            var acc_rot = sh_out_rot[di] * alpha;
+            let w_idx = di >> 3u;
+            let bit_sh = (di & 7u) << 2u;
+            for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
+                let slot_v = hot_v_base + t_start + k;
+                let v_sc = hot_kv_sc[slot_v];
+                let word = hot_kv_q4[slot_v * p.d8 + w_idx];
+                let vv = f32((word >> bit_sh) & 0xFu) - 8.0;
+                acc_rot = acc_rot + (sh_scores[k] * v_sc) * vv;
+            }
+            sh_out_rot[di] = acc_rot;
+            di = di + 64u;
+        }
+        workgroupBarrier();
+    }
+
+    // 5. Normalize and apply ONE inverse WHT to sh_out_rot, then combine with sh_out_raw!
+    let inv_sum = 1.0 / max(run_sum, 1e-20);
+    di = tid;
+    while (di < p.d) {
+        sh_out_raw[di] = sh_out_raw[di] * inv_sum;
+        sh_out_rot[di] = sh_out_rot[di] * inv_sum;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    if (p.n_hot > 0u) {
+        var h: u32 = 1u;
+        while (h < p.d) {
+            var pair = tid;
+            while (pair < half_d) {
+                let blk = pair / h;
+                let off = pair % h;
+                let i0 = blk * (h * 2u) + off;
+                let i1 = i0 + h;
+                let x = sh_out_rot[i0];
+                let y = sh_out_rot[i1];
+                sh_out_rot[i0] = x + y;
+                sh_out_rot[i1] = x - y;
+                pair = pair + 64u;
+            }
+            workgroupBarrier();
+            h = h * 2u;
+        }
+        di = tid;
+        while (di < p.d) {
+            out_buf[q_off + di] = sh_out_raw[di] + sh_out_rot[di] * inv_sqrt_d;
+            di = di + 64u;
+        }
+    } else {
+        di = tid;
+        while (di < p.d) {
+            out_buf[q_off + di] = sh_out_raw[di];
+            di = di + 64u;
+        }
+    }
+}
+"#;

@@ -471,6 +471,34 @@ mod tests {
                     kind.label()
                 );
             }
+
+            // 7. Verify GPU WGSL BasinKV / OasisKV (WHT-INT4 RAM + O(1) GPU slab + hot-page cache)
+            //    fork_prefix + swap_out_to_ram -> swap_in_from_ram is BIT-EXACT (0.0 diff)!
+            let basin_kind = KvCacheKind::BasinQuest {
+                vram_budget: 24,
+                block_size: 4,
+            };
+            let mut b_ref = model.new_smart_cache(basin_kind, 1, &dev);
+            let _ = model.forward_with_smart_cache_last(&seq[..40], 1, 40, &mut b_ref).unwrap();
+            assert!(b_ref.host_ram_bytes() > 0, "BasinKV should offload WHT-INT4 blocks to host RAM");
+            let b_fork = b_ref.fork_prefix(&dev).unwrap();
+            let b_snap = b_fork.swap_out_to_ram(&dev).unwrap();
+            assert!(b_snap.ram_bytes() > 0);
+            let mut b_restored = SmartKvCache::swap_in_from_ram(&b_snap, &dev).unwrap();
+            let mut b_ref_last = Vec::new();
+            let mut b_res_last = Vec::new();
+            for &tok in &seq[40..48] {
+                b_ref_last = model.forward_with_smart_cache_last(&[tok], 1, 1, &mut b_ref).unwrap().to_vec().unwrap();
+                b_res_last = model.forward_with_smart_cache_last(&[tok], 1, 1, &mut b_restored).unwrap().to_vec().unwrap();
+            }
+            let (b_hits, b_fetches) = b_ref.basin_page_cache_stats();
+            assert!(b_hits + b_fetches > 0, "BasinKV should record hot-page cache telemetry");
+            let b_err = b_ref_last
+                .iter()
+                .zip(b_res_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(b_err, 0.0, "BasinKV GPU slab fork+swap roundtrip must be bit-exact!");
         });
     }
 }
