@@ -1394,15 +1394,30 @@ impl SmartLayerKvCache {
                 d,
                 capacity,
                 seq_len,
-            } => Ok(SwappedLayerKv::PreallocFlash {
-                k: k.to_host_vec(device)?,
-                v: v.to_host_vec(device)?,
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                seq_len: *seq_len,
-            }),
+            } => {
+                // Compact to live [0..seq_len] per (b, h_kv) so idle host RAM scales with seq_len, not capacity!
+                let full_k = k.to_host_vec(device)?;
+                let full_v = v.to_host_vec(device)?;
+                let bh = *b * *h_kv;
+                let row_live = *seq_len * *d;
+                let row_cap = *capacity * *d;
+                let mut ck = Vec::with_capacity(bh * row_live);
+                let mut cv = Vec::with_capacity(bh * row_live);
+                for i in 0..bh {
+                    let s0 = i * row_cap;
+                    ck.extend_from_slice(&full_k[s0..s0 + row_live]);
+                    cv.extend_from_slice(&full_v[s0..s0 + row_live]);
+                }
+                Ok(SwappedLayerKv::PreallocFlash {
+                    k: ck,
+                    v: cv,
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    seq_len: *seq_len,
+                })
+            }
             Self::QuantizedInt8 {
                 k_q,
                 k_scales,
@@ -1413,17 +1428,37 @@ impl SmartLayerKvCache {
                 d,
                 capacity,
                 seq_len,
-            } => Ok(SwappedLayerKv::QuantizedInt8 {
-                k_q: k_q.to_host_vec(device)?,
-                k_scales: k_scales.to_host_vec(device)?,
-                v_q: v_q.to_host_vec(device)?,
-                v_scales: v_scales.to_host_vec(device)?,
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                seq_len: *seq_len,
-            }),
+            } => {
+                let full_kq = k_q.to_host_vec(device)?;
+                let full_ks = k_scales.to_host_vec(device)?;
+                let full_vq = v_q.to_host_vec(device)?;
+                let full_vs = v_scales.to_host_vec(device)?;
+                let bh = *b * *h_kv;
+                let d4 = *d / 4;
+                let mut ckq = Vec::with_capacity(bh * *seq_len * d4);
+                let mut cks = Vec::with_capacity(bh * *seq_len);
+                let mut cvq = Vec::with_capacity(bh * *seq_len * d4);
+                let mut cvs = Vec::with_capacity(bh * *seq_len);
+                for i in 0..bh {
+                    let q0 = i * *capacity * d4;
+                    let s0 = i * *capacity;
+                    ckq.extend_from_slice(&full_kq[q0..q0 + *seq_len * d4]);
+                    cvq.extend_from_slice(&full_vq[q0..q0 + *seq_len * d4]);
+                    cks.extend_from_slice(&full_ks[s0..s0 + *seq_len]);
+                    cvs.extend_from_slice(&full_vs[s0..s0 + *seq_len]);
+                }
+                Ok(SwappedLayerKv::QuantizedInt8 {
+                    k_q: ckq,
+                    k_scales: cks,
+                    v_q: cvq,
+                    v_scales: cvs,
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    seq_len: *seq_len,
+                })
+            }
             Self::TurboQuantGpu {
                 k_packed,
                 v_packed,
@@ -1475,25 +1510,72 @@ impl SmartLayerKvCache {
                 stream_win,
                 retrieval_mask_bits,
                 ..
-            } => Ok(SwappedLayerKv::KiviQ4Gpu {
-                k_packed: k_packed.to_host_vec(device)?,
-                v_packed: v_packed.to_host_vec(device)?,
-                k_grp_meta: k_grp_meta.to_host_vec(device)?,
-                v_tok_meta: v_tok_meta.to_host_vec(device)?,
-                exact_kv: exact_kv.to_host_vec(device)?,
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                max_groups: *max_groups,
-                group_size: *group_size,
-                sink_len: *sink_len,
-                exact_cap: *exact_cap,
-                seq_len: *seq_len,
-                n_groups: *n_groups,
-                stream_win: *stream_win,
-                retrieval_mask_bits: *retrieval_mask_bits,
-            }),
+            } => {
+                // Sparse Duo-aware compaction: retrieval heads keep 0..n_groups,
+                // streaming heads keep ONLY [g_start..n_groups], and exact_kv keeps ONLY [0..n_exact]!
+                let full_kp = k_packed.to_host_vec(device)?;
+                let full_vp = v_packed.to_host_vec(device)?;
+                let full_km = k_grp_meta.to_host_vec(device)?;
+                let full_vm = v_tok_meta.to_host_vec(device)?;
+                let full_ex = exact_kv.to_host_vec(device)?;
+                let d8 = *d / 8;
+                let gs = *group_size;
+                let n_sink = (*seq_len).min(*sink_len);
+                let res_len = seq_len.saturating_sub(*sink_len + *n_groups * gs);
+                let n_exact = n_sink + res_len;
+                let stream_groups = if *stream_win == 0 {
+                    *n_groups
+                } else {
+                    (*stream_win + gs - 1) / gs
+                };
+                let mut ckp = Vec::new();
+                let mut cvp = Vec::new();
+                let mut ckm = Vec::new();
+                let mut cvm = Vec::new();
+                let mut cex = Vec::with_capacity(*b * *h_kv * 2 * n_exact * *d);
+                for bi in 0..*b {
+                    for h in 0..*h_kv {
+                        let bh_kv = bi * *h_kv + h;
+                        let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
+                        let g_start = if is_ret || *stream_win == 0 || *n_groups <= stream_groups {
+                            0
+                        } else {
+                            *n_groups - stream_groups
+                        };
+                        let t_start = g_start * gs;
+                        let t_end = *n_groups * gs;
+                        let slot_base = bh_kv * *capacity;
+                        ckp.extend_from_slice(&full_kp[(slot_base + t_start) * d8..(slot_base + t_end) * d8]);
+                        cvp.extend_from_slice(&full_vp[(slot_base + t_start) * d8..(slot_base + t_end) * d8]);
+                        cvm.extend_from_slice(&full_vm[(slot_base + t_start) * 2..(slot_base + t_end) * 2]);
+                        let m_base = bh_kv * *max_groups * 2 * *d;
+                        ckm.extend_from_slice(&full_km[m_base + g_start * 2 * *d..m_base + *n_groups * 2 * *d]);
+                        let ek_base = (bh_kv * 2) * *exact_cap * *d;
+                        let ev_base = (bh_kv * 2 + 1) * *exact_cap * *d;
+                        cex.extend_from_slice(&full_ex[ek_base..ek_base + n_exact * *d]);
+                        cex.extend_from_slice(&full_ex[ev_base..ev_base + n_exact * *d]);
+                    }
+                }
+                Ok(SwappedLayerKv::KiviQ4Gpu {
+                    k_packed: ckp,
+                    v_packed: cvp,
+                    k_grp_meta: ckm,
+                    v_tok_meta: cvm,
+                    exact_kv: cex,
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    max_groups: *max_groups,
+                    group_size: *group_size,
+                    sink_len: *sink_len,
+                    exact_cap: *exact_cap,
+                    seq_len: *seq_len,
+                    n_groups: *n_groups,
+                    stream_win: *stream_win,
+                    retrieval_mask_bits: *retrieval_mask_bits,
+                })
+            }
             _ => Err(TensorError::InvalidArg(
                 "swap_out_to_ram supports PreallocFlash, QuantizedInt8, TurboQuantGpu, and BasinQuest caches".into(),
             )),
@@ -1511,15 +1593,28 @@ impl SmartLayerKvCache {
                 d,
                 capacity,
                 seq_len,
-            } => Ok(Self::PreallocFlash {
-                k: DeviceF32Buf::from_slice(k, device),
-                v: DeviceF32Buf::from_slice(v, device),
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                seq_len: *seq_len,
-            }),
+            } => {
+                let bh = *b * *h_kv;
+                let row_live = *seq_len * *d;
+                let row_cap = *capacity * *d;
+                let mut fk = vec![0.0f32; bh * row_cap];
+                let mut fv = vec![0.0f32; bh * row_cap];
+                for i in 0..bh {
+                    let s0 = i * row_live;
+                    let d0 = i * row_cap;
+                    fk[d0..d0 + row_live].copy_from_slice(&k[s0..s0 + row_live]);
+                    fv[d0..d0 + row_live].copy_from_slice(&v[s0..s0 + row_live]);
+                }
+                Ok(Self::PreallocFlash {
+                    k: DeviceF32Buf::from_slice(&fk, device),
+                    v: DeviceF32Buf::from_slice(&fv, device),
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    seq_len: *seq_len,
+                })
+            }
             SwappedLayerKv::QuantizedInt8 {
                 k_q,
                 k_scales,
@@ -1530,17 +1625,35 @@ impl SmartLayerKvCache {
                 d,
                 capacity,
                 seq_len,
-            } => Ok(Self::QuantizedInt8 {
-                k_q: DeviceU32Buf::from_slice(k_q, device),
-                k_scales: DeviceF32Buf::from_slice(k_scales, device),
-                v_q: DeviceU32Buf::from_slice(v_q, device),
-                v_scales: DeviceF32Buf::from_slice(v_scales, device),
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                seq_len: *seq_len,
-            }),
+            } => {
+                let bh = *b * *h_kv;
+                let d4 = *d / 4;
+                let mut fkq = vec![0u32; bh * *capacity * d4];
+                let mut fks = vec![0.0f32; bh * *capacity];
+                let mut fvq = vec![0u32; bh * *capacity * d4];
+                let mut fvs = vec![0.0f32; bh * *capacity];
+                for i in 0..bh {
+                    let qs = i * *seq_len * d4;
+                    let qd = i * *capacity * d4;
+                    let ss = i * *seq_len;
+                    let sd = i * *capacity;
+                    fkq[qd..qd + *seq_len * d4].copy_from_slice(&k_q[qs..qs + *seq_len * d4]);
+                    fvq[qd..qd + *seq_len * d4].copy_from_slice(&v_q[qs..qs + *seq_len * d4]);
+                    fks[sd..sd + *seq_len].copy_from_slice(&k_scales[ss..ss + *seq_len]);
+                    fvs[sd..sd + *seq_len].copy_from_slice(&v_scales[ss..ss + *seq_len]);
+                }
+                Ok(Self::QuantizedInt8 {
+                    k_q: DeviceU32Buf::from_slice(&fkq, device),
+                    k_scales: DeviceF32Buf::from_slice(&fks, device),
+                    v_q: DeviceU32Buf::from_slice(&fvq, device),
+                    v_scales: DeviceF32Buf::from_slice(&fvs, device),
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    seq_len: *seq_len,
+                })
+            }
             SwappedLayerKv::TurboQuantGpu {
                 k_packed,
                 v_packed,
@@ -1591,26 +1704,86 @@ impl SmartLayerKvCache {
                 n_groups,
                 stream_win,
                 retrieval_mask_bits,
-            } => Ok(Self::KiviQ4Gpu {
-                k_packed: DeviceU32Buf::from_slice(k_packed, device),
-                v_packed: DeviceU32Buf::from_slice(v_packed, device),
-                k_grp_meta: DeviceF32Buf::from_slice(k_grp_meta, device),
-                v_tok_meta: DeviceF32Buf::from_slice(v_tok_meta, device),
-                exact_kv: DeviceF32Buf::from_slice(exact_kv, device),
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                max_groups: *max_groups,
-                group_size: *group_size,
-                sink_len: *sink_len,
-                exact_cap: *exact_cap,
-                seq_len: *seq_len,
-                n_groups: *n_groups,
-                stream_win: *stream_win,
-                retrieval_mask_bits: *retrieval_mask_bits,
-                device: device.clone(),
-            }),
+            } => {
+                let d8 = *d / 8;
+                let gs = *group_size;
+                let slots = *b * *h_kv * *capacity;
+                let n_sink = (*seq_len).min(*sink_len);
+                let res_len = seq_len.saturating_sub(*sink_len + *n_groups * gs);
+                let n_exact = n_sink + res_len;
+                let stream_groups = if *stream_win == 0 {
+                    *n_groups
+                } else {
+                    (*stream_win + gs - 1) / gs
+                };
+                let mut fkp = vec![0u32; slots * d8];
+                let mut fvp = vec![0u32; slots * d8];
+                let mut fkm = vec![0.0f32; *b * *h_kv * *max_groups * 2 * *d];
+                let mut fvm = vec![0.0f32; slots * 2];
+                let mut fex = vec![0.0f32; *b * *h_kv * 2 * *exact_cap * *d];
+                let mut p_cur = 0usize;
+                let mut vm_cur = 0usize;
+                let mut km_cur = 0usize;
+                let mut ex_cur = 0usize;
+                for bi in 0..*b {
+                    for h in 0..*h_kv {
+                        let bh_kv = bi * *h_kv + h;
+                        let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
+                        let g_start = if is_ret || *stream_win == 0 || *n_groups <= stream_groups {
+                            0
+                        } else {
+                            *n_groups - stream_groups
+                        };
+                        let t_start = g_start * gs;
+                        let t_end = *n_groups * gs;
+                        let n_tok = t_end - t_start;
+                        let n_g = *n_groups - g_start;
+                        let slot_base = bh_kv * *capacity;
+                        let p_len = n_tok * d8;
+                        fkp[(slot_base + t_start) * d8..(slot_base + t_end) * d8]
+                            .copy_from_slice(&k_packed[p_cur..p_cur + p_len]);
+                        fvp[(slot_base + t_start) * d8..(slot_base + t_end) * d8]
+                            .copy_from_slice(&v_packed[p_cur..p_cur + p_len]);
+                        p_cur += p_len;
+                        let vm_len = n_tok * 2;
+                        fvm[(slot_base + t_start) * 2..(slot_base + t_end) * 2]
+                            .copy_from_slice(&v_tok_meta[vm_cur..vm_cur + vm_len]);
+                        vm_cur += vm_len;
+                        let km_len = n_g * 2 * *d;
+                        let m_base = bh_kv * *max_groups * 2 * *d;
+                        fkm[m_base + g_start * 2 * *d..m_base + *n_groups * 2 * *d]
+                            .copy_from_slice(&k_grp_meta[km_cur..km_cur + km_len]);
+                        km_cur += km_len;
+                        let ex_len = n_exact * *d;
+                        let ek_base = (bh_kv * 2) * *exact_cap * *d;
+                        let ev_base = (bh_kv * 2 + 1) * *exact_cap * *d;
+                        fex[ek_base..ek_base + ex_len].copy_from_slice(&exact_kv[ex_cur..ex_cur + ex_len]);
+                        ex_cur += ex_len;
+                        fex[ev_base..ev_base + ex_len].copy_from_slice(&exact_kv[ex_cur..ex_cur + ex_len]);
+                        ex_cur += ex_len;
+                    }
+                }
+                Ok(Self::KiviQ4Gpu {
+                    k_packed: DeviceU32Buf::from_slice(&fkp, device),
+                    v_packed: DeviceU32Buf::from_slice(&fvp, device),
+                    k_grp_meta: DeviceF32Buf::from_slice(&fkm, device),
+                    v_tok_meta: DeviceF32Buf::from_slice(&fvm, device),
+                    exact_kv: DeviceF32Buf::from_slice(&fex, device),
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    max_groups: *max_groups,
+                    group_size: *group_size,
+                    sink_len: *sink_len,
+                    exact_cap: *exact_cap,
+                    seq_len: *seq_len,
+                    n_groups: *n_groups,
+                    stream_win: *stream_win,
+                    retrieval_mask_bits: *retrieval_mask_bits,
+                    device: device.clone(),
+                })
+            }
         }
     }
 }

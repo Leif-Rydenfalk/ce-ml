@@ -601,7 +601,7 @@ pub fn run_pool_bench(
         no_grad(|| -> Result<()> {
             // 1. Reference unpaged single-agent run for bit-exact verification
             let mut ref_cache = make_cache();
-            let _ = model.forward_with_smart_cache(&prefix_ids, 1, p_len, &mut ref_cache)?;
+            let _ = model.forward_with_smart_cache_last(&prefix_ids, 1, p_len, &mut ref_cache)?;
             for &tid in &turn1_ids {
                 let _ = model.forward_with_smart_cache(&[tid], 1, 1, &mut ref_cache)?;
             }
@@ -661,6 +661,10 @@ pub fn run_pool_bench(
             );
             Ok(())
         })?;
+        if let Device::Gpu(g) = device {
+            g.clear_pool();
+        }
+        device.sync();
     }
     println!("  (Baseline: 32 unpaged FP32 agents without prefix pool/RAM paging = {:.2} MB GPU VRAM)", naive_32_fp32_mb);
     println!("========================================================================================================================\n");

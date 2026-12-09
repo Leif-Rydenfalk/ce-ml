@@ -141,7 +141,7 @@ pub fn load_hf_llama_model(
     let hf_cfg = HfLlamaConfig::load(&model_dir.join("config.json"))?;
     let t_cfg = hf_cfg.to_transformer_config(max_seq_len);
 
-    let varmap = VarMap::new(device.clone());
+    let varmap = VarMap::new_for_load(device.clone());
     let model = TransformerLM::new(t_cfg, varmap.builder())?;
     device.sync();
 
