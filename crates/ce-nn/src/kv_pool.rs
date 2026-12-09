@@ -147,6 +147,31 @@ impl AgentKvPool {
         Ok(())
     }
 
+    /// Check out a session's `SmartKvCache` (restoring from CPU RAM if paused) so the caller can
+    /// run decode without holding the pool lock, then re-insert via `insert_session`.
+    pub fn take_session(&mut self, session_id: &str) -> Result<Option<SmartKvCache>> {
+        self.gpu_lru.retain(|s| s != session_id);
+        match self.sessions.remove(session_id) {
+            Some(SessionResidency::Gpu(cache)) => Ok(Some(cache)),
+            Some(SessionResidency::CpuRam(snap)) => {
+                let restored = SmartKvCache::swap_in_from_ram(&snap, &self.device)?;
+                self.stats.swap_ins += 1;
+                Ok(Some(restored))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Fork a registered shared prefix and return the GPU-cloned cache directly to the caller.
+    pub fn clone_prefix(&mut self, prefix_id: &str) -> Result<Option<SmartKvCache>> {
+        let Some(root) = self.prefixes.get(prefix_id) else {
+            return Ok(None);
+        };
+        let forked = root.fork_prefix(&self.device)?;
+        self.stats.prefix_hits += 1;
+        Ok(Some(forked))
+    }
+
     /// Remove and drop a completed session cleanly.
     pub fn remove_session(&mut self, session_id: &str) -> bool {
         self.gpu_lru.retain(|s| s != session_id);

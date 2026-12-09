@@ -9,6 +9,7 @@
 //! - True Sparse Confidence-Gated Platonic Routing (`135M` fast path, sparse `360M` escalation) +
 //!   Math/Logic Cortex carry-chain offload + Paged Saccade retrieval on long documents.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -114,6 +115,7 @@ pub struct LoadedModels {
     pub smol_model: TransformerLM,
     pub smol_tok: HfBpeTokenizer,
     pub duo_mask_135m: Vec<Vec<bool>>,
+    pub default_sys_prefix_ids: Vec<u32>,
 }
 
 pub struct AwakeEngine {
@@ -236,6 +238,7 @@ pub struct AppState {
     pub plato_report_cache: RwLock<Option<PlatosKeyReport>>,
     pub awake_status_cache: RwLock<Option<AwakeTttStatus>>,
     pub kv_pool: Mutex<AgentKvPool>,
+    pub session_tokens: RwLock<HashMap<String, (bool, Vec<u32>)>>,
     pub gpu_lock: Mutex<()>,
     pub requests_served: AtomicUsize,
     pub tokens_generated: AtomicUsize,
@@ -538,7 +541,77 @@ where
                 models.smol_model.new_smart_cache(kind, 1, &state.device)
             }
         };
-        let (use_360, mut cache, mut next_tok) = if req.mode == "brain" || req.mode == "moe" {
+
+        // Try resuming an existing multi-turn pooled session (GPU or swapped-in from CPU RAM!)
+        let resumed = if let Some(ref sid) = req.session_id {
+            let prev_meta = state.session_tokens.read().ok().and_then(|m| m.get(sid).cloned());
+            if let Some((prev_360, prev_ids)) = prev_meta {
+                if !prev_ids.is_empty()
+                    && prompt_ids.len() > prev_ids.len()
+                    && prompt_ids.starts_with(&prev_ids)
+                {
+                    let taken = state
+                        .kv_pool
+                        .lock()
+                        .ok()
+                        .and_then(|mut p| p.take_session(sid).ok().flatten());
+                    taken
+                        .filter(|c| c.seq_len() == prev_ids.len())
+                        .map(|c| (prev_360, prev_ids.len(), c))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (use_360, mut cache, mut next_tok) = if let Some((prev_360, matched_len, mut c)) = resumed {
+            route_name = if prev_360 {
+                "resumed_360m_pool".into()
+            } else {
+                "resumed_135m_pool".into()
+            };
+            on_route(&route_name, None);
+            let m = if prev_360 { &models.smol360_model } else { &models.smol_model };
+            let mut last = Vec::new();
+            for &tid in &prompt_ids[matched_len..] {
+                last = m.forward_with_smart_cache(&[tid], 1, 1, &mut c)?.to_vec()?;
+            }
+            let tok = sampler.sample(&last[..vocab], &hist);
+            (prev_360, c, tok)
+        } else if req.mode == "smollm2"
+            && req.kv_cache == "duo_turboquant"
+            && !models.default_sys_prefix_ids.is_empty()
+            && prompt_ids.len() > models.default_sys_prefix_ids.len()
+            && prompt_ids.starts_with(&models.default_sys_prefix_ids)
+        {
+            let forked_opt = state
+                .kv_pool
+                .lock()
+                .ok()
+                .and_then(|mut p| p.clone_prefix("default-sys-duo").ok().flatten());
+            if let Some(mut c135) = forked_opt {
+                route_name = "prefix_fork_135m_duo_tq".into();
+                on_route(&route_name, None);
+                let mut last = Vec::new();
+                for &tid in &prompt_ids[models.default_sys_prefix_ids.len()..] {
+                    last = models.smol_model.forward_with_smart_cache(&[tid], 1, 1, &mut c135)?.to_vec()?;
+                }
+                let tok = sampler.sample(&last[..vocab], &hist);
+                (false, c135, tok)
+            } else {
+                route_name = "standalone_135m".into();
+                on_route(&route_name, None);
+                let mut c135 = make_135_cache();
+                let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
+                let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+                let tok = sampler.sample(&last135[..vocab], &hist);
+                (false, c135, tok)
+            }
+        } else if req.mode == "brain" || req.mode == "moe" {
             let mut c135 = make_135_cache();
             let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
             let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
@@ -622,6 +695,9 @@ where
             ) {
                 if let Ok(mut pool) = state.kv_pool.lock() {
                     let _ = pool.insert_session(sid.clone(), cache);
+                }
+                if let Ok(mut sm) = state.session_tokens.write() {
+                    sm.insert(sid.clone(), (use_360, hist));
                 }
             }
         }
@@ -733,6 +809,7 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
         plato_report_cache: RwLock::new(None),
         awake_status_cache: RwLock::new(None),
         kv_pool: Mutex::new(AgentKvPool::new(device.clone(), 4)),
+        session_tokens: RwLock::new(HashMap::new()),
         gpu_lock: Mutex::new(()),
         requests_served: AtomicUsize::new(0),
         tokens_generated: AtomicUsize::new(0),
@@ -790,8 +867,34 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                     })
                     .map(|(m, _)| m)
                     .unwrap_or_default();
+                    let default_sys_prefix = "<|im_start|>system\nYou are a helpful, concise, accurate AI assistant running in pure Rust on an NVIDIA GTX 1060 GPU.<|im_end|>\n";
+                    let default_sys_prefix_ids = smol_tok.encode(default_sys_prefix);
+                    if !duo_mask_135m.is_empty() && !default_sys_prefix_ids.is_empty() {
+                        let mut root_cache = smol_model.new_duo_turboquant_gpu_cache(
+                            512,
+                            4,
+                            32,
+                            32,
+                            &duo_mask_135m,
+                            &st.device,
+                        );
+                        if no_grad(|| {
+                            smol_model.forward_with_smart_cache(
+                                &default_sys_prefix_ids,
+                                1,
+                                default_sys_prefix_ids.len(),
+                                &mut root_cache,
+                            )
+                        })
+                        .is_ok()
+                        {
+                            if let Ok(mut pool) = st.kv_pool.lock() {
+                                pool.register_prefix("default-sys-duo", root_cache);
+                            }
+                        }
+                    }
                     println!(
-                        "[Boot 1/3] Models live ({:.1}M + {:.1}M params, DuoAttn calibrated) in {:.1}s — chat is now ready!",
+                        "[Boot 1/3] Models live ({:.1}M + {:.1}M params, DuoAttn calibrated + shared prefix warmed) in {:.1}s — chat is now ready!",
                         smol360_vm.num_params() as f64 / 1e6,
                         smol_vm.num_params() as f64 / 1e6,
                         t0.elapsed().as_secs_f32()
@@ -803,49 +906,68 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                         smol_model,
                         smol_tok,
                         duo_mask_135m,
+                        default_sys_prefix_ids,
                     })
                 };
 
                 *st.models.write().unwrap() = Some(Arc::clone(&loaded));
-                st.set_boot("calibrating_plato", 50, "Chat ready. Calibrating Plato's Key (360M <-> 135M) and aligning student...", true, false, false, None);
 
-                let plato = {
-                    let _g = st.gpu_lock.lock().unwrap();
-                    PlatonicMoESystem::bootstrap_and_train(
-                        &loaded.smol360_model,
-                        &loaded.smol_model,
-                        &loaded.smol_tok,
-                        &st.device,
-                        plato_steps,
-                    )?
-                };
-                *st.plato_report_cache.write().unwrap() = Some(plato.report.clone());
-                *st.plato.write().unwrap() = Some(Arc::new(Mutex::new(plato)));
-                st.set_boot("training_math", 75, "Plato's Key active. Training Carry-Chain Math & Logic Cortex...", true, true, false, None);
+                let mut plato_ready = false;
+                if plato_steps > 0 {
+                    st.set_boot("calibrating_plato", 50, "Chat ready. Calibrating Plato's Key (360M <-> 135M) and aligning student...", true, false, false, None);
+                    let plato = {
+                        let _g = st.gpu_lock.lock().unwrap();
+                        PlatonicMoESystem::bootstrap_and_train(
+                            &loaded.smol360_model,
+                            &loaded.smol_model,
+                            &loaded.smol_tok,
+                            &st.device,
+                            plato_steps,
+                        )?
+                    };
+                    *st.plato_report_cache.write().unwrap() = Some(plato.report.clone());
+                    *st.plato.write().unwrap() = Some(Arc::new(Mutex::new(plato)));
+                    plato_ready = true;
+                } else {
+                    println!("[Boot 2/3] Plato's Key calibration skipped (--plato-steps 0).");
+                }
 
-                let awake_engine = {
-                    let _g = st.gpu_lock.lock().unwrap();
-                    let (alg_vm, alg_brain, _s1, s2) = train_and_bench_algebra_rl(&st.device, sft_steps, rl_steps)?;
-                    let alg_opt = AdamW::new(alg_vm.params(), AdamWConfig::default());
-                    AwakeEngine {
-                        brain: alg_brain,
-                        vm: alg_vm,
-                        opt: alg_opt,
-                        rng: Rng::seed_from_u64(20261207),
-                        replay_mistakes: Vec::new(),
-                        awake_steps: sft_steps + rl_steps,
-                        rollouts_verified: rl_steps * 32 * 6,
-                        alice_local_syncs: 0,
-                        outer_weights: Vec::new(),
-                        outer_mom: Vec::new(),
-                        latest_scores: s2,
-                        last_update: Instant::now(),
-                    }
+                let mut math_ready = false;
+                if sft_steps > 0 || rl_steps > 0 {
+                    st.set_boot("training_math", 75, "Training Carry-Chain Math & Logic Cortex...", true, plato_ready, false, None);
+                    let awake_engine = {
+                        let _g = st.gpu_lock.lock().unwrap();
+                        let (alg_vm, alg_brain, _s1, s2) = train_and_bench_algebra_rl(&st.device, sft_steps, rl_steps)?;
+                        let alg_opt = AdamW::new(alg_vm.params(), AdamWConfig::default());
+                        AwakeEngine {
+                            brain: alg_brain,
+                            vm: alg_vm,
+                            opt: alg_opt,
+                            rng: Rng::seed_from_u64(20261207),
+                            replay_mistakes: Vec::new(),
+                            awake_steps: sft_steps + rl_steps,
+                            rollouts_verified: rl_steps * 32 * 6,
+                            alice_local_syncs: 0,
+                            outer_weights: Vec::new(),
+                            outer_mom: Vec::new(),
+                            latest_scores: s2,
+                            last_update: Instant::now(),
+                        }
+                    };
+                    *st.awake_status_cache.write().unwrap() = Some(awake_engine.status());
+                    *st.awake.write().unwrap() = Some(Arc::new(Mutex::new(awake_engine)));
+                    math_ready = true;
+                } else {
+                    println!("[Boot 3/3] Math Cortex training skipped (--sft-steps 0 --rl-steps 0).");
+                }
+
+                let ready_detail = if plato_ready && math_ready {
+                    "All cortices online: Sparse Platonic-MoE + Plato's Key + Carry-Chain Math/Logic."
+                } else {
+                    "Fast-serve mode online: Models + Duo+TurboQuant GPU AgentKvPool ready."
                 };
-                *st.awake_status_cache.write().unwrap() = Some(awake_engine.status());
-                *st.awake.write().unwrap() = Some(Arc::new(Mutex::new(awake_engine)));
-                st.set_boot("ready", 100, "All cortices online: Sparse Platonic-MoE + Plato's Key + Carry-Chain Math/Logic.", true, true, true, None);
-                println!("[Boot 3/3] Full cognitive stack READY in {:.1}s!", t0.elapsed().as_secs_f32());
+                st.set_boot("ready", 100, ready_detail, true, plato_ready, math_ready, None);
+                println!("[Boot READY] Serving stack online in {:.1}s!", t0.elapsed().as_secs_f32());
 
                 // 3. Background Awake-TTT loop (only runs when GPU is idle via try_lock!)
                 if awake_secs > 0 {
