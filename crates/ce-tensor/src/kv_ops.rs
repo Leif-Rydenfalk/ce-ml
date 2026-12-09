@@ -1797,3 +1797,539 @@ pub fn flash_decode_attn_basin_wht4(
         )),
     }
 }
+
+// ── 8. Fused Zero-Readback GPU/CPU KIVI-Q4 Asymmetric KV Ops ────────────────
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct KvKiviWriteResidualParams {
+    b: u32,
+    h_kv: u32,
+    t_src: u32,
+    d: u32,
+    exact_cap: u32,
+    src_tok_off: u32,
+    dst_slot_off: u32,
+    n_copy: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kv_kivi_write_residual(
+    src_k: &Tensor,
+    src_v: &Tensor,
+    exact_kv: &mut DeviceF32Buf,
+    b: usize,
+    h_kv: usize,
+    t_src: usize,
+    d: usize,
+    exact_cap: usize,
+    src_tok_off: usize,
+    dst_slot_off: usize,
+    n_copy: usize,
+) -> Result<()> {
+    if n_copy == 0 {
+        return Ok(());
+    }
+    let k_raw = src_k.raw();
+    let v_raw = src_v.raw();
+    match (&k_raw.device, &k_raw.storage, &v_raw.storage, exact_kv) {
+        (Device::Cpu, Storage::Cpu(kv), Storage::Cpu(vv), DeviceF32Buf::Cpu(ekv)) => {
+            for bh in 0..(b * h_kv) {
+                for ti in 0..n_copy {
+                    let s_off = (bh * t_src + src_tok_off + ti) * d;
+                    let k_dst = ((bh * 2) * exact_cap + dst_slot_off + ti) * d;
+                    let v_dst = ((bh * 2 + 1) * exact_cap + dst_slot_off + ti) * d;
+                    ekv[k_dst..k_dst + d].copy_from_slice(&kv[s_off..s_off + d]);
+                    ekv[v_dst..v_dst + d].copy_from_slice(&vv[s_off..s_off + d]);
+                }
+            }
+            Ok(())
+        }
+        (Device::Gpu(ctx), Storage::Gpu(kb), Storage::Gpu(vb), DeviceF32Buf::Gpu(ekvb)) => {
+            let params = KvKiviWriteResidualParams {
+                b: b as u32,
+                h_kv: h_kv as u32,
+                t_src: t_src as u32,
+                d: d as u32,
+                exact_cap: exact_cap as u32,
+                src_tok_off: src_tok_off as u32,
+                dst_slot_off: dst_slot_off as u32,
+                n_copy: n_copy as u32,
+            };
+            ctx.dispatch(
+                "kv_kivi_write_residual",
+                kv_kernels::KV_KIVI_WRITE_RESIDUAL,
+                &[kb, vb, ekvb],
+                &params,
+                (div_ceil_u32(b * h_kv * n_copy * d, 64), 1, 1),
+            );
+            Ok(())
+        }
+        _ => Err(TensorError::DeviceMismatch("src_kv".into(), "kivi_exact".into())),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct KvKiviQuantizeSrcParams {
+    b: u32,
+    h_kv: u32,
+    t_src: u32,
+    d: u32,
+    d8: u32,
+    capacity: u32,
+    max_groups: u32,
+    group_size: u32,
+    src_tok_off: u32,
+    dst_grp_off: u32,
+    n_groups: u32,
+    _pad: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kv_kivi_quantize_src_groups(
+    src_k: &Tensor,
+    src_v: &Tensor,
+    k_packed: &mut DeviceU32Buf,
+    v_packed: &mut DeviceU32Buf,
+    k_grp_meta: &mut DeviceF32Buf,
+    v_tok_meta: &mut DeviceF32Buf,
+    b: usize,
+    h_kv: usize,
+    t_src: usize,
+    d: usize,
+    capacity: usize,
+    max_groups: usize,
+    group_size: usize,
+    src_tok_off: usize,
+    dst_grp_off: usize,
+    n_groups: usize,
+) -> Result<()> {
+    if n_groups == 0 {
+        return Ok(());
+    }
+    let d8 = d / 8;
+    let k_raw = src_k.raw();
+    let v_raw = src_v.raw();
+    match (
+        &k_raw.device,
+        &k_raw.storage,
+        &v_raw.storage,
+        k_packed,
+        v_packed,
+        k_grp_meta,
+        v_tok_meta,
+    ) {
+        (
+            Device::Cpu,
+            Storage::Cpu(kv),
+            Storage::Cpu(vv),
+            DeviceU32Buf::Cpu(kp),
+            DeviceU32Buf::Cpu(vp),
+            DeviceF32Buf::Cpu(km),
+            DeviceF32Buf::Cpu(vm),
+        ) => {
+            for bh in 0..(b * h_kv) {
+                for gi in 0..n_groups {
+                    let dst_g = dst_grp_off + gi;
+                    let s_t0 = src_tok_off + gi * group_size;
+                    let d_t0 = dst_g * group_size;
+                    let m_base = ((bh * max_groups + dst_g) * 2) * d;
+                    for di in 0..d {
+                        let mut mn = f32::INFINITY;
+                        let mut mx = f32::NEG_INFINITY;
+                        for t in 0..group_size {
+                            let val = kv[(bh * t_src + s_t0 + t) * d + di];
+                            if val < mn { mn = val; }
+                            if val > mx { mx = val; }
+                        }
+                        let sc = ((mx - mn) / 15.0).max(1e-7);
+                        km[m_base + di] = mn;
+                        km[m_base + d + di] = sc;
+                    }
+                    for t in 0..group_size {
+                        let s_off = (bh * t_src + s_t0 + t) * d;
+                        let dst_slot = bh * capacity + d_t0 + t;
+                        for g in 0..d8 {
+                            let mut kw = 0u32;
+                            for r in 0..8 {
+                                let di = g * 8 + r;
+                                let mn = km[m_base + di];
+                                let sc = km[m_base + d + di];
+                                let q = ((kv[s_off + di] - mn) / sc).round().clamp(0.0, 15.0) as u32;
+                                kw |= (q & 15) << (r * 4);
+                            }
+                            kp[dst_slot * d8 + g] = kw;
+                        }
+                        let mut vmin = f32::INFINITY;
+                        let mut vmax = f32::NEG_INFINITY;
+                        for di in 0..d {
+                            let val = vv[s_off + di];
+                            if val < vmin { vmin = val; }
+                            if val > vmax { vmax = val; }
+                        }
+                        let vsc = ((vmax - vmin) / 15.0).max(1e-7);
+                        vm[dst_slot * 2] = vmin;
+                        vm[dst_slot * 2 + 1] = vsc;
+                        for g in 0..d8 {
+                            let mut vw = 0u32;
+                            for r in 0..8 {
+                                let di = g * 8 + r;
+                                let q = ((vv[s_off + di] - vmin) / vsc).round().clamp(0.0, 15.0) as u32;
+                                vw |= (q & 15) << (r * 4);
+                            }
+                            vp[dst_slot * d8 + g] = vw;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        (
+            Device::Gpu(ctx),
+            Storage::Gpu(kb),
+            Storage::Gpu(vb),
+            DeviceU32Buf::Gpu(kpb),
+            DeviceU32Buf::Gpu(vpb),
+            DeviceF32Buf::Gpu(kmb),
+            DeviceF32Buf::Gpu(vmb),
+        ) => {
+            let params = KvKiviQuantizeSrcParams {
+                b: b as u32,
+                h_kv: h_kv as u32,
+                t_src: t_src as u32,
+                d: d as u32,
+                d8: d8 as u32,
+                capacity: capacity as u32,
+                max_groups: max_groups as u32,
+                group_size: group_size as u32,
+                src_tok_off: src_tok_off as u32,
+                dst_grp_off: dst_grp_off as u32,
+                n_groups: n_groups as u32,
+                _pad: 0,
+            };
+            ctx.dispatch(
+                "kv_kivi_quantize_src",
+                kv_kernels::KV_KIVI_QUANTIZE_SRC,
+                &[kb, vb, kpb, vpb, kmb, vmb],
+                &params,
+                ((b * h_kv * n_groups) as u32, 1, 1),
+            );
+            Ok(())
+        }
+        _ => Err(TensorError::DeviceMismatch("src_kv".into(), "kivi_q4".into())),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct KvKiviQuantizeExactParams {
+    b: u32,
+    h_kv: u32,
+    exact_cap: u32,
+    d: u32,
+    d8: u32,
+    capacity: u32,
+    max_groups: u32,
+    group_size: u32,
+    sink_len: u32,
+    dst_g: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kv_kivi_quantize_exact_group(
+    device: &Device,
+    exact_kv: &DeviceF32Buf,
+    k_packed: &mut DeviceU32Buf,
+    v_packed: &mut DeviceU32Buf,
+    k_grp_meta: &mut DeviceF32Buf,
+    v_tok_meta: &mut DeviceF32Buf,
+    b: usize,
+    h_kv: usize,
+    exact_cap: usize,
+    d: usize,
+    capacity: usize,
+    max_groups: usize,
+    group_size: usize,
+    sink_len: usize,
+    dst_g: usize,
+) -> Result<()> {
+    let d8 = d / 8;
+    match (device, exact_kv, k_packed, v_packed, k_grp_meta, v_tok_meta) {
+        (
+            Device::Cpu,
+            DeviceF32Buf::Cpu(ekv),
+            DeviceU32Buf::Cpu(kp),
+            DeviceU32Buf::Cpu(vp),
+            DeviceF32Buf::Cpu(km),
+            DeviceF32Buf::Cpu(vm),
+        ) => {
+            for bh in 0..(b * h_kv) {
+                let ek_base = (bh * 2) * exact_cap;
+                let ev_base = (bh * 2 + 1) * exact_cap;
+                let d_t0 = dst_g * group_size;
+                let m_base = ((bh * max_groups + dst_g) * 2) * d;
+                for di in 0..d {
+                    let mut mn = f32::INFINITY;
+                    let mut mx = f32::NEG_INFINITY;
+                    for t in 0..group_size {
+                        let val = ekv[(ek_base + sink_len + t) * d + di];
+                        if val < mn { mn = val; }
+                        if val > mx { mx = val; }
+                    }
+                    let sc = ((mx - mn) / 15.0).max(1e-7);
+                    km[m_base + di] = mn;
+                    km[m_base + d + di] = sc;
+                }
+                for t in 0..group_size {
+                    let ek_off = (ek_base + sink_len + t) * d;
+                    let ev_off = (ev_base + sink_len + t) * d;
+                    let dst_slot = bh * capacity + d_t0 + t;
+                    for g in 0..d8 {
+                        let mut kw = 0u32;
+                        for r in 0..8 {
+                            let di = g * 8 + r;
+                            let mn = km[m_base + di];
+                            let sc = km[m_base + d + di];
+                            let q = ((ekv[ek_off + di] - mn) / sc).round().clamp(0.0, 15.0) as u32;
+                            kw |= (q & 15) << (r * 4);
+                        }
+                        kp[dst_slot * d8 + g] = kw;
+                    }
+                    let mut vmin = f32::INFINITY;
+                    let mut vmax = f32::NEG_INFINITY;
+                    for di in 0..d {
+                        let val = ekv[ev_off + di];
+                        if val < vmin { vmin = val; }
+                        if val > vmax { vmax = val; }
+                    }
+                    let vsc = ((vmax - vmin) / 15.0).max(1e-7);
+                    vm[dst_slot * 2] = vmin;
+                    vm[dst_slot * 2 + 1] = vsc;
+                    for g in 0..d8 {
+                        let mut vw = 0u32;
+                        for r in 0..8 {
+                            let di = g * 8 + r;
+                            let q = ((ekv[ev_off + di] - vmin) / vsc).round().clamp(0.0, 15.0) as u32;
+                            vw |= (q & 15) << (r * 4);
+                        }
+                        vp[dst_slot * d8 + g] = vw;
+                    }
+                }
+            }
+            Ok(())
+        }
+        (
+            Device::Gpu(ctx),
+            DeviceF32Buf::Gpu(ekvb),
+            DeviceU32Buf::Gpu(kpb),
+            DeviceU32Buf::Gpu(vpb),
+            DeviceF32Buf::Gpu(kmb),
+            DeviceF32Buf::Gpu(vmb),
+        ) => {
+            let params = KvKiviQuantizeExactParams {
+                b: b as u32,
+                h_kv: h_kv as u32,
+                exact_cap: exact_cap as u32,
+                d: d as u32,
+                d8: d8 as u32,
+                capacity: capacity as u32,
+                max_groups: max_groups as u32,
+                group_size: group_size as u32,
+                sink_len: sink_len as u32,
+                dst_g: dst_g as u32,
+                _p0: 0,
+                _p1: 0,
+            };
+            ctx.dispatch(
+                "kv_kivi_quantize_exact",
+                kv_kernels::KV_KIVI_QUANTIZE_EXACT,
+                &[ekvb, kpb, vpb, kmb, vmb],
+                &params,
+                ((b * h_kv) as u32, 1, 1),
+            );
+            Ok(())
+        }
+        _ => Err(TensorError::DeviceMismatch("exact_kv".into(), "kivi_q4".into())),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashDecodeKiviQ4Params {
+    b: u32,
+    h_q: u32,
+    h_kv: u32,
+    d: u32,
+    d8: u32,
+    capacity: u32,
+    max_groups: u32,
+    group_size: u32,
+    n_groups: u32,
+    exact_cap: u32,
+    n_exact: u32,
+    scale: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_attn_kivi_q4(
+    q: &Tensor,
+    k_packed: &DeviceU32Buf,
+    v_packed: &DeviceU32Buf,
+    k_grp_meta: &DeviceF32Buf,
+    v_tok_meta: &DeviceF32Buf,
+    exact_kv: &DeviceF32Buf,
+    b: usize,
+    h_q: usize,
+    h_kv: usize,
+    d: usize,
+    capacity: usize,
+    max_groups: usize,
+    group_size: usize,
+    n_groups: usize,
+    exact_cap: usize,
+    n_exact: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    let d8 = d / 8;
+    let q_raw = q.raw();
+    let out_shape = Shape::new(vec![b, h_q, 1, d]);
+    match (
+        &q_raw.device,
+        &q_raw.storage,
+        k_packed,
+        v_packed,
+        k_grp_meta,
+        v_tok_meta,
+        exact_kv,
+    ) {
+        (
+            Device::Cpu,
+            Storage::Cpu(qv),
+            DeviceU32Buf::Cpu(kp),
+            DeviceU32Buf::Cpu(vp),
+            DeviceF32Buf::Cpu(km),
+            DeviceF32Buf::Cpu(vm),
+            DeviceF32Buf::Cpu(ekv),
+        ) => {
+            let n_rep = h_q / h_kv;
+            let n_quant = n_groups * group_size;
+            let mut out = vec![0.0f32; b * h_q * d];
+            for bi in 0..b {
+                for hq in 0..h_q {
+                    let hkv = hq / n_rep;
+                    let bh_kv = bi * h_kv + hkv;
+                    let q_row = &qv[(bi * h_q + hq) * d..(bi * h_q + hq + 1) * d];
+                    let ek_base = (bh_kv * 2) * exact_cap * d;
+                    let ev_base = (bh_kv * 2 + 1) * exact_cap * d;
+                    let slot_base = bh_kv * capacity;
+
+                    let mut scores = Vec::with_capacity(n_exact + n_quant);
+                    let mut m = f32::NEG_INFINITY;
+                    for t in 0..n_exact {
+                        let dot: f32 = q_row
+                            .iter()
+                            .zip(ekv[ek_base + t * d..ek_base + (t + 1) * d].iter())
+                            .map(|(a, b)| a * b)
+                            .sum();
+                        let s = dot * scale;
+                        scores.push(s);
+                        if s > m { m = s; }
+                    }
+                    for grp in 0..n_groups {
+                        let m_base = ((bh_kv * max_groups + grp) * 2) * d;
+                        let q_kmin: f32 = (0..d).map(|j| q_row[j] * km[m_base + j]).sum();
+                        let t0 = grp * group_size;
+                        for k in 0..group_size {
+                            let slot = slot_base + t0 + k;
+                            let mut dot = q_kmin;
+                            for g in 0..d8 {
+                                let w = kp[slot * d8 + g];
+                                for r in 0..8 {
+                                    let j = g * 8 + r;
+                                    let nib = ((w >> (r * 4)) & 15) as f32;
+                                    dot += q_row[j] * km[m_base + d + j] * nib;
+                                }
+                            }
+                            let s = dot * scale;
+                            scores.push(s);
+                            if s > m { m = s; }
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - m).exp();
+                        sum += *s;
+                    }
+                    let inv = 1.0 / sum.max(1e-20);
+                    let o_row = &mut out[(bi * h_q + hq) * d..(bi * h_q + hq + 1) * d];
+                    let mut idx = 0usize;
+                    for t in 0..n_exact {
+                        let w = scores[idx] * inv;
+                        idx += 1;
+                        let vs = &ekv[ev_base + t * d..ev_base + (t + 1) * d];
+                        for j in 0..d { o_row[j] += w * vs[j]; }
+                    }
+                    for t in 0..n_quant {
+                        let w = scores[idx] * inv;
+                        idx += 1;
+                        let slot = slot_base + t;
+                        let vmin = vm[slot * 2];
+                        let vsc = vm[slot * 2 + 1];
+                        for g in 0..d8 {
+                            let word = vp[slot * d8 + g];
+                            for r in 0..8 {
+                                let j = g * 8 + r;
+                                let nib = ((word >> (r * 4)) & 15) as f32;
+                                o_row[j] += w * (vmin + vsc * nib);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Tensor::from_raw(
+                RawTensor::from_cpu_arc(Arc::new(out), out_shape),
+                false,
+            ))
+        }
+        (
+            Device::Gpu(ctx),
+            Storage::Gpu(qb),
+            DeviceU32Buf::Gpu(kpb),
+            DeviceU32Buf::Gpu(vpb),
+            DeviceF32Buf::Gpu(kmb),
+            DeviceF32Buf::Gpu(vmb),
+            DeviceF32Buf::Gpu(ekvb),
+        ) => {
+            let out_buf = ctx.alloc_f32(b * h_q * d);
+            let params = FlashDecodeKiviQ4Params {
+                b: b as u32,
+                h_q: h_q as u32,
+                h_kv: h_kv as u32,
+                d: d as u32,
+                d8: d8 as u32,
+                capacity: capacity as u32,
+                max_groups: max_groups as u32,
+                group_size: group_size as u32,
+                n_groups: n_groups as u32,
+                exact_cap: exact_cap as u32,
+                n_exact: n_exact as u32,
+                scale,
+            };
+            ctx.dispatch(
+                "flash_decode_attn_kivi_q4",
+                kv_kernels::FLASH_DECODE_ATTN_KIVI_Q4,
+                &[qb, kpb, vpb, kmb, vmb, ekvb, &out_buf],
+                &params,
+                ((b * h_q) as u32, 1, 1),
+            );
+            Ok(Tensor::from_raw(
+                RawTensor::from_gpu_buf(out_buf, out_shape, q_raw.device.clone()),
+                false,
+            ))
+        }
+        _ => Err(TensorError::DeviceMismatch("q".into(), "kivi_q4_gpu".into())),
+    }
+}

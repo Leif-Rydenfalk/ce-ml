@@ -499,6 +499,32 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert_eq!(b_err, 0.0, "BasinKV GPU slab fork+swap roundtrip must be bit-exact!");
+
+            // 8. Verify Fused GPU WGSL KIVI-Q4-GPU across group boundary + bit-exact fork & RAM swap!
+            let kivi_gpu_kind = KvCacheKind::KiviQ4Gpu {
+                capacity: 64,
+                sink_len: 4,
+                group_size: 16,
+            };
+            let mut k_ref = model.new_smart_cache(kivi_gpu_kind, 1, &dev);
+            let _ = model.forward_with_smart_cache_last(&seq[..38], 1, 38, &mut k_ref).unwrap();
+            let k_fork = k_ref.fork_prefix(&dev).unwrap();
+            let k_snap = k_fork.swap_out_to_ram(&dev).unwrap();
+            assert!(k_snap.ram_bytes() > 0);
+            let mut k_res = SmartKvCache::swap_in_from_ram(&k_snap, &dev).unwrap();
+            let mut k_ref_last = Vec::new();
+            let mut k_res_last = Vec::new();
+            for &tok in &seq[38..48] {
+                k_ref_last = model.forward_with_smart_cache_last(&[tok], 1, 1, &mut k_ref).unwrap().to_vec().unwrap();
+                k_res_last = model.forward_with_smart_cache_last(&[tok], 1, 1, &mut k_res).unwrap().to_vec().unwrap();
+            }
+            assert!(k_ref_last.iter().all(|x| x.is_finite()), "KiviQ4Gpu produced NaN");
+            let k_err = k_ref_last
+                .iter()
+                .zip(k_res_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(k_err, 0.0, "KiviQ4Gpu fork+swap roundtrip must be bit-exact!");
         });
     }
 }

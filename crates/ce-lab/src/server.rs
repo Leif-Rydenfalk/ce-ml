@@ -370,9 +370,10 @@ fn select_kv_kind(kv_name: &str, cap: usize) -> KvCacheKind {
             stream_win: 32,
             recent_fp_len: 32,
         },
-        "kivi_q4" => KvCacheKind::KiviQ4 {
+        "kivi_q4" => KvCacheKind::KiviQ4Gpu {
+            capacity: cap,
             sink_len: 4,
-            recent_len: 32,
+            group_size: 32,
         },
         "basin_quest" => KvCacheKind::BasinQuest {
             vram_budget: 128,
@@ -706,6 +707,7 @@ where
                     | KvCacheKind::QuantizedInt8 { .. }
                     | KvCacheKind::TurboQuantGpu { .. }
                     | KvCacheKind::BasinQuest { .. }
+                    | KvCacheKind::KiviQ4Gpu { .. }
             ) {
                 if let Ok(mut pool) = state.kv_pool.lock() {
                     let _ = pool.insert_session(sid.clone(), cache);

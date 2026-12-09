@@ -63,6 +63,14 @@ pub enum KvCacheKind {
         stream_win: usize,
         recent_fp_len: usize,
     },
+    /// Fused zero-readback GPU WGSL **KIVI-Q4** (ICML 2024 Asymmetric 4-Bit KV):
+    /// Keys quantized per-channel per `group_size` tokens (`<= 64`), Values quantized per-token,
+    /// with `sink_len` exact FP32 attention sinks + active FP32 residual group!
+    KiviQ4Gpu {
+        capacity: usize,
+        sink_len: usize,
+        group_size: usize,
+    },
 }
 
 impl KvCacheKind {
@@ -99,6 +107,7 @@ impl KvCacheKind {
                 retrieval_heads,
             } => format!("DuoAttn (ret={retrieval_heads},{sink_len}+{recent_len})"),
             Self::TurboQuantGpu { .. } => "TurboQuant-GPU WGSL (3b+QJL)".into(),
+            Self::KiviQ4Gpu { group_size, .. } => format!("KIVI-Q4-GPU WGSL (G={group_size})"),
         }
     }
 }
@@ -232,6 +241,24 @@ pub enum SmartLayerKvCache {
         stream_win: usize,
         recent_fp_len: usize,
         retrieval_mask_bits: u32,
+    },
+    KiviQ4Gpu {
+        k_packed: DeviceU32Buf,
+        v_packed: DeviceU32Buf,
+        k_grp_meta: DeviceF32Buf,
+        v_tok_meta: DeviceF32Buf,
+        exact_kv: DeviceF32Buf,
+        b: usize,
+        h_kv: usize,
+        d: usize,
+        capacity: usize,
+        max_groups: usize,
+        group_size: usize,
+        sink_len: usize,
+        exact_cap: usize,
+        seq_len: usize,
+        n_groups: usize,
+        device: Device,
     },
 }
 
@@ -395,6 +422,35 @@ impl SmartLayerKvCache {
                     retrieval_mask_bits: u32::MAX, // all heads retrieval by default
                 }
             }
+            KvCacheKind::KiviQ4Gpu {
+                capacity,
+                sink_len,
+                group_size,
+            } => {
+                let gs = group_size.clamp(8, 64);
+                let d8 = head_dim / 8;
+                let max_groups = ((capacity.saturating_sub(sink_len) + gs - 1) / gs).max(1);
+                let exact_cap = (sink_len + gs).max(1);
+                let slots = batch * h_kv * capacity;
+                Self::KiviQ4Gpu {
+                    k_packed: DeviceU32Buf::zeros(slots * d8, device),
+                    v_packed: DeviceU32Buf::zeros(slots * d8, device),
+                    k_grp_meta: DeviceF32Buf::zeros(batch * h_kv * max_groups * 2 * head_dim, device),
+                    v_tok_meta: DeviceF32Buf::zeros(slots * 2, device),
+                    exact_kv: DeviceF32Buf::zeros(batch * h_kv * 2 * exact_cap * head_dim, device),
+                    b: batch,
+                    h_kv,
+                    d: head_dim,
+                    capacity,
+                    max_groups,
+                    group_size: gs,
+                    sink_len,
+                    exact_cap,
+                    seq_len: 0,
+                    n_groups: 0,
+                    device: device.clone(),
+                }
+            }
         }
     }
 
@@ -413,6 +469,7 @@ impl SmartLayerKvCache {
             Self::BasinQuest(l) => l.seq_len,
             Self::DuoAttention(l) => l.seq_len,
             Self::TurboQuantGpu { seq_len, .. } => *seq_len,
+            Self::KiviQ4Gpu { seq_len, .. } => *seq_len,
         }
     }
 
@@ -520,6 +577,27 @@ impl SmartLayerKvCache {
                 }
                 b * total_quant_slots * bytes_per_slot + 2 * b * total_exact_slots * d * 4
             }
+            Self::KiviQ4Gpu {
+                b,
+                h_kv,
+                d,
+                group_size,
+                sink_len,
+                seq_len,
+                n_groups,
+                ..
+            } => {
+                let d8 = d / 8;
+                let n_quant = *n_groups * *group_size;
+                let n_sink = (*seq_len).min(*sink_len);
+                let res_len = seq_len.saturating_sub(*sink_len + n_quant);
+                let n_exact = n_sink + res_len;
+                let bh = b * h_kv;
+                let q_bytes = bh * n_quant * (d8 * 2 + 2) * 4;
+                let k_meta_bytes = bh * (*n_groups) * 2 * d * 4;
+                let exact_bytes = bh * 2 * n_exact * d * 4;
+                q_bytes + k_meta_bytes + exact_bytes
+            }
         }
     }
 
@@ -562,6 +640,14 @@ impl SmartLayerKvCache {
                 sink_v,
                 ..
             } => k_packed.byte_len() + v_packed.byte_len() + meta.byte_len() + sink_k.byte_len() + sink_v.byte_len(),
+            Self::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                ..
+            } => k_packed.byte_len() + v_packed.byte_len() + k_grp_meta.byte_len() + v_tok_meta.byte_len() + exact_kv.byte_len(),
         }
     }
 
@@ -870,6 +956,79 @@ impl SmartLayerKvCache {
                 *seq_len += t_new;
                 Ok(())
             }
+            Self::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                b,
+                h_kv,
+                d,
+                capacity,
+                max_groups,
+                group_size,
+                sink_len,
+                exact_cap,
+                seq_len,
+                n_groups,
+                device,
+            } => {
+                if *seq_len + t_new > *capacity {
+                    return Err(TensorError::InvalidArg(format!(
+                        "KiviQ4Gpu overflow: {} + {} > {}",
+                        *seq_len, t_new, *capacity
+                    )));
+                }
+                let mut src_pos = 0usize;
+                if *seq_len < *sink_len && src_pos < t_new {
+                    let take = (*sink_len - *seq_len).min(t_new - src_pos);
+                    kv_ops::kv_kivi_write_residual(
+                        new_k, new_v, exact_kv, *b, *h_kv, t_new, *d, *exact_cap, src_pos, *seq_len, take,
+                    )?;
+                    *seq_len += take;
+                    src_pos += take;
+                }
+                let mut res_len = seq_len.saturating_sub(*sink_len + *n_groups * *group_size);
+                if res_len > 0 && src_pos < t_new {
+                    let need = (*group_size - res_len).min(t_new - src_pos);
+                    kv_ops::kv_kivi_write_residual(
+                        new_k, new_v, exact_kv, *b, *h_kv, t_new, *d, *exact_cap, src_pos, *sink_len + res_len, need,
+                    )?;
+                    *seq_len += need;
+                    src_pos += need;
+                    res_len += need;
+                    if res_len == *group_size {
+                        kv_ops::kv_kivi_quantize_exact_group(
+                            device, exact_kv, k_packed, v_packed, k_grp_meta, v_tok_meta,
+                            *b, *h_kv, *exact_cap, *d, *capacity, *max_groups, *group_size, *sink_len, *n_groups,
+                        )?;
+                        *n_groups += 1;
+                        res_len = 0;
+                    }
+                }
+                let rem = t_new - src_pos;
+                if res_len == 0 && rem >= *group_size {
+                    let full_g = rem / *group_size;
+                    kv_ops::kv_kivi_quantize_src_groups(
+                        new_k, new_v, k_packed, v_packed, k_grp_meta, v_tok_meta,
+                        *b, *h_kv, t_new, *d, *capacity, *max_groups, *group_size, src_pos, *n_groups, full_g,
+                    )?;
+                    *n_groups += full_g;
+                    let consumed = full_g * *group_size;
+                    *seq_len += consumed;
+                    src_pos += consumed;
+                }
+                let tail = t_new - src_pos;
+                if tail > 0 {
+                    let cur_res = seq_len.saturating_sub(*sink_len + *n_groups * *group_size);
+                    kv_ops::kv_kivi_write_residual(
+                        new_k, new_v, exact_kv, *b, *h_kv, t_new, *d, *exact_cap, src_pos, *sink_len + cur_res, tail,
+                    )?;
+                    *seq_len += tail;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1003,6 +1162,47 @@ impl SmartLayerKvCache {
                 *retrieval_mask_bits,
                 scale,
             ),
+            Self::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                b,
+                h_kv,
+                d,
+                capacity,
+                max_groups,
+                group_size,
+                sink_len,
+                exact_cap,
+                seq_len,
+                n_groups,
+                ..
+            } => {
+                let n_sink = (*seq_len).min(*sink_len);
+                let res_len = seq_len.saturating_sub(*sink_len + *n_groups * *group_size);
+                let n_exact = n_sink + res_len;
+                kv_ops::flash_decode_attn_kivi_q4(
+                    q,
+                    k_packed,
+                    v_packed,
+                    k_grp_meta,
+                    v_tok_meta,
+                    exact_kv,
+                    *b,
+                    h_q,
+                    *h_kv,
+                    *d,
+                    *capacity,
+                    *max_groups,
+                    *group_size,
+                    *n_groups,
+                    *exact_cap,
+                    n_exact,
+                    scale,
+                )
+            }
         }
     }
 
@@ -1114,6 +1314,41 @@ impl SmartLayerKvCache {
                 recent_fp_len: *recent_fp_len,
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
+            Self::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                b,
+                h_kv,
+                d,
+                capacity,
+                max_groups,
+                group_size,
+                sink_len,
+                exact_cap,
+                seq_len,
+                n_groups,
+                ..
+            } => Ok(Self::KiviQ4Gpu {
+                k_packed: k_packed.clone_device(device)?,
+                v_packed: v_packed.clone_device(device)?,
+                k_grp_meta: k_grp_meta.clone_device(device)?,
+                v_tok_meta: v_tok_meta.clone_device(device)?,
+                exact_kv: exact_kv.clone_device(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                max_groups: *max_groups,
+                group_size: *group_size,
+                sink_len: *sink_len,
+                exact_cap: *exact_cap,
+                seq_len: *seq_len,
+                n_groups: *n_groups,
+                device: device.clone(),
+            }),
             _ => Err(TensorError::InvalidArg(
                 "fork_prefix currently supports PreallocFlash, QuantizedInt8, Concat, and SOTA KV caches".into(),
             )),
@@ -1193,6 +1428,40 @@ impl SmartLayerKvCache {
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
             Self::BasinQuest(l) => Ok(SwappedLayerKv::BasinQuest(l.clone())),
+            Self::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                b,
+                h_kv,
+                d,
+                capacity,
+                max_groups,
+                group_size,
+                sink_len,
+                exact_cap,
+                seq_len,
+                n_groups,
+                ..
+            } => Ok(SwappedLayerKv::KiviQ4Gpu {
+                k_packed: k_packed.to_host_vec(device)?,
+                v_packed: v_packed.to_host_vec(device)?,
+                k_grp_meta: k_grp_meta.to_host_vec(device)?,
+                v_tok_meta: v_tok_meta.to_host_vec(device)?,
+                exact_kv: exact_kv.to_host_vec(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                max_groups: *max_groups,
+                group_size: *group_size,
+                sink_len: *sink_len,
+                exact_cap: *exact_cap,
+                seq_len: *seq_len,
+                n_groups: *n_groups,
+            }),
             _ => Err(TensorError::InvalidArg(
                 "swap_out_to_ram supports PreallocFlash, QuantizedInt8, TurboQuantGpu, and BasinQuest caches".into(),
             )),
@@ -1272,6 +1541,40 @@ impl SmartLayerKvCache {
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
             SwappedLayerKv::BasinQuest(l) => Ok(Self::BasinQuest(l.clone())),
+            SwappedLayerKv::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                b,
+                h_kv,
+                d,
+                capacity,
+                max_groups,
+                group_size,
+                sink_len,
+                exact_cap,
+                seq_len,
+                n_groups,
+            } => Ok(Self::KiviQ4Gpu {
+                k_packed: DeviceU32Buf::from_slice(k_packed, device),
+                v_packed: DeviceU32Buf::from_slice(v_packed, device),
+                k_grp_meta: DeviceF32Buf::from_slice(k_grp_meta, device),
+                v_tok_meta: DeviceF32Buf::from_slice(v_tok_meta, device),
+                exact_kv: DeviceF32Buf::from_slice(exact_kv, device),
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                max_groups: *max_groups,
+                group_size: *group_size,
+                sink_len: *sink_len,
+                exact_cap: *exact_cap,
+                seq_len: *seq_len,
+                n_groups: *n_groups,
+                device: device.clone(),
+            }),
         }
     }
 }
@@ -1316,6 +1619,23 @@ pub enum SwappedLayerKv {
         retrieval_mask_bits: u32,
     },
     BasinQuest(BasinQuestLayer),
+    KiviQ4Gpu {
+        k_packed: Vec<u32>,
+        v_packed: Vec<u32>,
+        k_grp_meta: Vec<f32>,
+        v_tok_meta: Vec<f32>,
+        exact_kv: Vec<f32>,
+        b: usize,
+        h_kv: usize,
+        d: usize,
+        capacity: usize,
+        max_groups: usize,
+        group_size: usize,
+        sink_len: usize,
+        exact_cap: usize,
+        seq_len: usize,
+        n_groups: usize,
+    },
 }
 
 impl SwappedLayerKv {
@@ -1338,6 +1658,14 @@ impl SwappedLayerKv {
                 ..
             } => (k_packed.len() + v_packed.len() + meta.len() + sink_k.len() + sink_v.len()) * 4,
             Self::BasinQuest(l) => l.host_ram_bytes() + l.active_vram_bytes(),
+            Self::KiviQ4Gpu {
+                k_packed,
+                v_packed,
+                k_grp_meta,
+                v_tok_meta,
+                exact_kv,
+                ..
+            } => (k_packed.len() + v_packed.len() + k_grp_meta.len() + v_tok_meta.len() + exact_kv.len()) * 4,
         }
     }
 }

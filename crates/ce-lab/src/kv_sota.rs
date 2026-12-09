@@ -546,6 +546,20 @@ pub fn run_pool_bench(
             Box::new(|| model.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: 320 }, 1, device)),
         ),
         (
+            "KIVI-Q4-GPU WGSL (G=32)",
+            Box::new(|| {
+                model.new_smart_cache(
+                    KvCacheKind::KiviQ4Gpu {
+                        capacity: 320,
+                        sink_len: 4,
+                        group_size: 32,
+                    },
+                    1,
+                    device,
+                )
+            }),
+        ),
+        (
             "Duo+TurboQuant-GPU (33%,4+32)",
             Box::new(|| model.new_duo_turboquant_gpu_cache(320, 4, 32, 32, &mask_33, device)),
         ),
@@ -763,6 +777,23 @@ pub fn run_basin_long_ctx_bench(
             Box::new({
                 let d = dev.clone();
                 move || model.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: cap }, 1, &d)
+            }),
+        ),
+        (
+            "KIVI-Q4-GPU WGSL (G=32, 4b)",
+            Box::new({
+                let d = dev.clone();
+                move || {
+                    model.new_smart_cache(
+                        KvCacheKind::KiviQ4Gpu {
+                            capacity: cap,
+                            sink_len: 4,
+                            group_size: 32,
+                        },
+                        1,
+                        &d,
+                    )
+                }
             }),
         ),
         (

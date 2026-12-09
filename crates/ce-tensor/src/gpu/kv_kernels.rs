@@ -2179,3 +2179,576 @@ fn main(
     }
 }
 "#;
+
+
+/// KIVI-Q4-GPU Step 1: Copy `n_copy` tokens starting at `src_tok_off` from `src_k`/`src_v`
+/// (`[B, H_kv, t_src, D]`) into `exact_kv` (`[B, H_kv, 2, exact_cap, D]`) at `dst_slot_off`.
+pub const KV_KIVI_WRITE_RESIDUAL: &str = r#"
+struct Params {
+    b: u32,
+    h_kv: u32,
+    t_src: u32,
+    d: u32,
+    exact_cap: u32,
+    src_tok_off: u32,
+    dst_slot_off: u32,
+    n_copy: u32,
+}
+
+@group(0) @binding(0) var<storage, read> src_k: array<f32>;
+@group(0) @binding(1) var<storage, read> src_v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> exact_kv: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = p.b * p.h_kv * p.n_copy * p.d;
+    if (idx >= total) { return; }
+    let di = idx % p.d;
+    let tmp0 = idx / p.d;
+    let ti = tmp0 % p.n_copy;
+    let bh = tmp0 / p.n_copy;
+    let dst_slot = p.dst_slot_off + ti;
+    if (dst_slot >= p.exact_cap) { return; }
+    let src_off = (bh * p.t_src + (p.src_tok_off + ti)) * p.d + di;
+    let k_dst = ((bh * 2u) * p.exact_cap + dst_slot) * p.d + di;
+    let v_dst = ((bh * 2u + 1u) * p.exact_cap + dst_slot) * p.d + di;
+    exact_kv[k_dst] = src_k[src_off];
+    exact_kv[v_dst] = src_v[src_off];
+}
+"#;
+
+/// KIVI-Q4-GPU Step 2a: Quantize `n_groups` complete `group_size`-token groups directly from
+/// `src_k`/`src_v` (`[B, H_kv, t_src, D]`, starting at `src_tok_off`) into:
+/// - K per-channel 4-bit unsigned `[0..15]` (`k_packed`, `k_grp_meta` `[B, H_kv, max_groups, 2, D]`)
+/// - V per-token 4-bit unsigned `[0..15]` (`v_packed`, `v_tok_meta` `[B, H_kv, capacity, 2]`)
+/// One workgroup (64 threads) per `(b, h_kv, group)`. Zero CPU readback!
+pub const KV_KIVI_QUANTIZE_SRC: &str = r#"
+struct Params {
+    b: u32,
+    h_kv: u32,
+    t_src: u32,
+    d: u32,
+    d8: u32,
+    capacity: u32,
+    max_groups: u32,
+    group_size: u32,
+    src_tok_off: u32,
+    dst_grp_off: u32,
+    n_groups: u32,
+    _pad: u32,
+}
+
+@group(0) @binding(0) var<storage, read> src_k: array<f32>;
+@group(0) @binding(1) var<storage, read> src_v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> k_packed: array<u32>;
+@group(0) @binding(3) var<storage, read_write> v_packed: array<u32>;
+@group(0) @binding(4) var<storage, read_write> k_grp_meta: array<f32>;
+@group(0) @binding(5) var<storage, read_write> v_tok_meta: array<f32>;
+@group(0) @binding(6) var<uniform> p: Params;
+
+var<workgroup> sh_k_min: array<f32, 256>;
+var<workgroup> sh_k_inv: array<f32, 256>;
+var<workgroup> sh_q4: array<u32, 256>;
+var<workgroup> sh_v_buf: array<f32, 256>;
+var<workgroup> sh_red_min: array<f32, 64>;
+var<workgroup> sh_red_max: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let total_wg = p.b * p.h_kv * p.n_groups;
+    let wg = wid.x;
+    if (wg >= total_wg) { return; }
+
+    let gi = wg % p.n_groups;
+    let bh = wg / p.n_groups;
+    let dst_g = p.dst_grp_off + gi;
+    if (dst_g >= p.max_groups) { return; }
+
+    let src_t0 = p.src_tok_off + gi * p.group_size;
+    let dst_t0 = dst_g * p.group_size;
+
+    // 1. K per-channel min/max across `group_size` tokens (each thread handles channel(s) di)
+    var di = tid;
+    while (di < p.d) {
+        var mn: f32 = 3.4028234e38;
+        var mx: f32 = -3.4028234e38;
+        for (var t: u32 = 0u; t < p.group_size; t = t + 1u) {
+            let val = src_k[(bh * p.t_src + src_t0 + t) * p.d + di];
+            mn = min(mn, val);
+            mx = max(mx, val);
+        }
+        let sc = max((mx - mn) / 15.0, 1e-7);
+        sh_k_min[di] = mn;
+        sh_k_inv[di] = 1.0 / sc;
+        let m_base = ((bh * p.max_groups + dst_g) * 2u) * p.d + di;
+        k_grp_meta[m_base] = mn;
+        k_grp_meta[m_base + p.d] = sc;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    // 2. Pack K per-channel 4-bit AND V per-token 4-bit for each token t in this group
+    for (var t: u32 = 0u; t < p.group_size; t = t + 1u) {
+        let src_off = (bh * p.t_src + src_t0 + t) * p.d;
+        let dst_tok = dst_t0 + t;
+        let dst_slot = bh * p.capacity + dst_tok;
+
+        // Quantize K[t, :] using per-channel (sh_k_min, sh_k_inv)
+        di = tid;
+        while (di < p.d) {
+            let q = clamp(round((src_k[src_off + di] - sh_k_min[di]) * sh_k_inv[di]), 0.0, 15.0);
+            sh_q4[di] = u32(q);
+            di = di + 64u;
+        }
+        workgroupBarrier();
+
+        var g = tid;
+        while (g < p.d8) {
+            var word: u32 = 0u;
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                word = word | ((sh_q4[g * 8u + r] & 15u) << (r * 4u));
+            }
+            k_packed[dst_slot * p.d8 + g] = word;
+            g = g + 64u;
+        }
+        workgroupBarrier();
+
+        // Load V[t, :] and collaboratively find per-token min/max
+        var lmin: f32 = 3.4028234e38;
+        var lmax: f32 = -3.4028234e38;
+        di = tid;
+        while (di < p.d) {
+            let vv = src_v[src_off + di];
+            sh_v_buf[di] = vv;
+            lmin = min(lmin, vv);
+            lmax = max(lmax, vv);
+            di = di + 64u;
+        }
+        sh_red_min[tid] = lmin;
+        sh_red_max[tid] = lmax;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red_min[tid] = min(sh_red_min[tid], sh_red_min[tid + stride]);
+                sh_red_max[tid] = max(sh_red_max[tid], sh_red_max[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let vmin = sh_red_min[0];
+        let vsc = max((sh_red_max[0] - vmin) / 15.0, 1e-7);
+        let vinv = 1.0 / vsc;
+        workgroupBarrier();
+
+        if (tid == 0u) {
+            v_tok_meta[dst_slot * 2u] = vmin;
+            v_tok_meta[dst_slot * 2u + 1u] = vsc;
+        }
+        di = tid;
+        while (di < p.d) {
+            let q = clamp(round((sh_v_buf[di] - vmin) * vinv), 0.0, 15.0);
+            sh_q4[di] = u32(q);
+            di = di + 64u;
+        }
+        workgroupBarrier();
+
+        g = tid;
+        while (g < p.d8) {
+            var word: u32 = 0u;
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                word = word | ((sh_q4[g * 8u + r] & 15u) << (r * 4u));
+            }
+            v_packed[dst_slot * p.d8 + g] = word;
+            g = g + 64u;
+        }
+        workgroupBarrier();
+    }
+}
+"#;
+
+/// KIVI-Q4-GPU Step 2b: Flush one completed `group_size`-token residual group from `exact_kv`
+/// (slots `[sink_len .. sink_len + group_size)`) into group `dst_g` on GPU. Zero CPU readback!
+pub const KV_KIVI_QUANTIZE_EXACT: &str = r#"
+struct Params {
+    b: u32,
+    h_kv: u32,
+    exact_cap: u32,
+    d: u32,
+    d8: u32,
+    capacity: u32,
+    max_groups: u32,
+    group_size: u32,
+    sink_len: u32,
+    dst_g: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+@group(0) @binding(0) var<storage, read> exact_kv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> k_packed: array<u32>;
+@group(0) @binding(2) var<storage, read_write> v_packed: array<u32>;
+@group(0) @binding(3) var<storage, read_write> k_grp_meta: array<f32>;
+@group(0) @binding(4) var<storage, read_write> v_tok_meta: array<f32>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+var<workgroup> sh_k_min: array<f32, 256>;
+var<workgroup> sh_k_inv: array<f32, 256>;
+var<workgroup> sh_q4: array<u32, 256>;
+var<workgroup> sh_v_buf: array<f32, 256>;
+var<workgroup> sh_red_min: array<f32, 64>;
+var<workgroup> sh_red_max: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let bh = wid.x;
+    if (bh >= p.b * p.h_kv || p.dst_g >= p.max_groups) { return; }
+
+    let exact_k_base = (bh * 2u) * p.exact_cap;
+    let exact_v_base = (bh * 2u + 1u) * p.exact_cap;
+    let dst_t0 = p.dst_g * p.group_size;
+
+    var di = tid;
+    while (di < p.d) {
+        var mn: f32 = 3.4028234e38;
+        var mx: f32 = -3.4028234e38;
+        for (var t: u32 = 0u; t < p.group_size; t = t + 1u) {
+            let val = exact_kv[(exact_k_base + p.sink_len + t) * p.d + di];
+            mn = min(mn, val);
+            mx = max(mx, val);
+        }
+        let sc = max((mx - mn) / 15.0, 1e-7);
+        sh_k_min[di] = mn;
+        sh_k_inv[di] = 1.0 / sc;
+        let m_base = ((bh * p.max_groups + p.dst_g) * 2u) * p.d + di;
+        k_grp_meta[m_base] = mn;
+        k_grp_meta[m_base + p.d] = sc;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    for (var t: u32 = 0u; t < p.group_size; t = t + 1u) {
+        let ek_off = (exact_k_base + p.sink_len + t) * p.d;
+        let ev_off = (exact_v_base + p.sink_len + t) * p.d;
+        let dst_slot = bh * p.capacity + dst_t0 + t;
+
+        di = tid;
+        while (di < p.d) {
+            let q = clamp(round((exact_kv[ek_off + di] - sh_k_min[di]) * sh_k_inv[di]), 0.0, 15.0);
+            sh_q4[di] = u32(q);
+            di = di + 64u;
+        }
+        workgroupBarrier();
+
+        var g = tid;
+        while (g < p.d8) {
+            var word: u32 = 0u;
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                word = word | ((sh_q4[g * 8u + r] & 15u) << (r * 4u));
+            }
+            k_packed[dst_slot * p.d8 + g] = word;
+            g = g + 64u;
+        }
+        workgroupBarrier();
+
+        var lmin: f32 = 3.4028234e38;
+        var lmax: f32 = -3.4028234e38;
+        di = tid;
+        while (di < p.d) {
+            let vv = exact_kv[ev_off + di];
+            sh_v_buf[di] = vv;
+            lmin = min(lmin, vv);
+            lmax = max(lmax, vv);
+            di = di + 64u;
+        }
+        sh_red_min[tid] = lmin;
+        sh_red_max[tid] = lmax;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red_min[tid] = min(sh_red_min[tid], sh_red_min[tid + stride]);
+                sh_red_max[tid] = max(sh_red_max[tid], sh_red_max[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let vmin = sh_red_min[0];
+        let vsc = max((sh_red_max[0] - vmin) / 15.0, 1e-7);
+        let vinv = 1.0 / vsc;
+        workgroupBarrier();
+
+        if (tid == 0u) {
+            v_tok_meta[dst_slot * 2u] = vmin;
+            v_tok_meta[dst_slot * 2u + 1u] = vsc;
+        }
+        di = tid;
+        while (di < p.d) {
+            let q = clamp(round((sh_v_buf[di] - vmin) * vinv), 0.0, 15.0);
+            sh_q4[di] = u32(q);
+            di = di + 64u;
+        }
+        workgroupBarrier();
+
+        g = tid;
+        while (g < p.d8) {
+            var word: u32 = 0u;
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                word = word | ((sh_q4[g * 8u + r] & 15u) << (r * 4u));
+            }
+            v_packed[dst_slot * p.d8 + g] = word;
+            g = g + 64u;
+        }
+        workgroupBarrier();
+    }
+}
+"#;
+
+/// Fused Zero-Readback GPU **KIVI-Q4 Flash-Decode Attention** (ICML 2024 Asymmetric 4-Bit KV):
+/// - Pass 1: Exact FP32 attention sinks + active residual group (`exact_kv`, `<= sink_len + group_size`).
+/// - Pass 2: Group-tiled 4-bit KIVI groups (`group_size <= 64`): pre-multiplies `sh_q * k_scale` and
+///   `dot(q, k_min)` ONCE per group, then computes pure 4-bit bitshift FMA for K & V!
+/// Uses 7 storage buffers (<= WebGPU 8-buffer limit), zero WHT, zero CPU readback!
+pub const FLASH_DECODE_ATTN_KIVI_Q4: &str = r#"
+struct Params {
+    b: u32,
+    h_q: u32,
+    h_kv: u32,
+    d: u32,
+    d8: u32,
+    capacity: u32,
+    max_groups: u32,
+    group_size: u32,
+    n_groups: u32,
+    exact_cap: u32,
+    n_exact: u32,
+    scale: f32,
+}
+
+@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_packed: array<u32>;
+@group(0) @binding(2) var<storage, read> v_packed: array<u32>;
+@group(0) @binding(3) var<storage, read> k_grp_meta: array<f32>;
+@group(0) @binding(4) var<storage, read> v_tok_meta: array<f32>;
+@group(0) @binding(5) var<storage, read> exact_kv: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(7) var<uniform> p: Params;
+
+var<workgroup> sh_q: array<f32, 256>;
+var<workgroup> sh_q_ksc: array<f32, 256>;
+var<workgroup> sh_out: array<f32, 256>;
+var<workgroup> sh_scores: array<f32, 64>;
+var<workgroup> sh_red: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let bh = wid.x;
+    let tid = lid.x;
+    if (bh >= p.b * p.h_q) { return; }
+
+    let bi = bh / p.h_q;
+    let hq = bh % p.h_q;
+    let n_rep = p.h_q / p.h_kv;
+    let hkv = hq / n_rep;
+    let bh_kv = bi * p.h_kv + hkv;
+    let q_off = bh * p.d;
+
+    var di = tid;
+    while (di < p.d) {
+        sh_q[di] = q_buf[q_off + di];
+        sh_out[di] = 0.0;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    var run_max: f32 = -3.4028234e38;
+    var run_sum: f32 = 0.0;
+
+    // 1. Pass 1: Exact FP32 Sinks + Residual Window
+    let exact_k_base = (bh_kv * 2u) * p.exact_cap * p.d;
+    let exact_v_base = (bh_kv * 2u + 1u) * p.exact_cap * p.d;
+    let exact_tiles = (p.n_exact + 63u) / 64u;
+    for (var tile: u32 = 0u; tile < exact_tiles; tile = tile + 1u) {
+        let t_start = tile * 64u;
+        let t = t_start + tid;
+        let tile_len = min(64u, p.n_exact - t_start);
+
+        var score: f32 = -3.4028234e38;
+        if (t < p.n_exact) {
+            let k_off = exact_k_base + t * p.d;
+            var dot: f32 = 0.0;
+            for (var dim: u32 = 0u; dim < p.d; dim = dim + 1u) {
+                dot = dot + sh_q[dim] * exact_kv[k_off + dim];
+            }
+            score = dot * p.scale;
+        }
+        sh_scores[tid] = score;
+        sh_red[tid] = score;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = max(sh_red[tid], sh_red[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let tile_max = sh_red[0];
+        workgroupBarrier();
+        let new_max = max(run_max, tile_max);
+        let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
+
+        var prob: f32 = 0.0;
+        if (t < p.n_exact) {
+            prob = exp(sh_scores[tid] - new_max);
+        }
+        sh_scores[tid] = prob;
+        sh_red[tid] = prob;
+        workgroupBarrier();
+
+        stride = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = sh_red[tid] + sh_red[tid + stride];
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        run_sum = run_sum * alpha + sh_red[0];
+        run_max = new_max;
+        workgroupBarrier();
+
+        di = tid;
+        while (di < p.d) {
+            var acc = sh_out[di] * alpha;
+            for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
+                acc = acc + sh_scores[k] * exact_kv[exact_v_base + (t_start + k) * p.d + di];
+            }
+            sh_out[di] = acc;
+            di = di + 64u;
+        }
+        workgroupBarrier();
+    }
+
+    // 2. Pass 2: KIVI-Q4 Quantized Groups (1 group <= 64 tokens per tile!)
+    let slot_base = bh_kv * p.capacity;
+    for (var grp: u32 = 0u; grp < p.n_groups; grp = grp + 1u) {
+        let m_base = ((bh_kv * p.max_groups + grp) * 2u) * p.d;
+        var local_qmin: f32 = 0.0;
+        di = tid;
+        while (di < p.d) {
+            let qv = sh_q[di];
+            local_qmin = local_qmin + qv * k_grp_meta[m_base + di];
+            sh_q_ksc[di] = qv * k_grp_meta[m_base + p.d + di];
+            di = di + 64u;
+        }
+        sh_red[tid] = local_qmin;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = sh_red[tid] + sh_red[tid + stride];
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let q_kmin_dot = sh_red[0];
+        workgroupBarrier();
+
+        let t0 = grp * p.group_size;
+        var score: f32 = -3.4028234e38;
+        if (tid < p.group_size) {
+            let slot_idx = slot_base + t0 + tid;
+            let k_off = slot_idx * p.d8;
+            var dot: f32 = q_kmin_dot;
+            for (var g: u32 = 0u; g < p.d8; g = g + 1u) {
+                let word = k_packed[k_off + g];
+                let base_d = g * 8u;
+                for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                    let nib = f32((word >> (r * 4u)) & 15u);
+                    dot = dot + sh_q_ksc[base_d + r] * nib;
+                }
+            }
+            score = dot * p.scale;
+        }
+        sh_scores[tid] = score;
+        sh_red[tid] = score;
+        workgroupBarrier();
+
+        stride = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = max(sh_red[tid], sh_red[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let tile_max = sh_red[0];
+        workgroupBarrier();
+        let new_max = max(run_max, tile_max);
+        let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
+
+        var prob: f32 = 0.0;
+        if (tid < p.group_size) {
+            prob = exp(sh_scores[tid] - new_max);
+        }
+        sh_scores[tid] = prob;
+        sh_red[tid] = prob;
+        workgroupBarrier();
+
+        stride = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = sh_red[tid] + sh_red[tid + stride];
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        run_sum = run_sum * alpha + sh_red[0];
+        run_max = new_max;
+        workgroupBarrier();
+
+        di = tid;
+        while (di < p.d) {
+            var acc = sh_out[di] * alpha;
+            let w_idx = di >> 3u;
+            let bit_sh = (di & 7u) << 2u;
+            for (var k: u32 = 0u; k < p.group_size; k = k + 1u) {
+                let slot_idx = slot_base + t0 + k;
+                let vmin = v_tok_meta[slot_idx * 2u];
+                let vsc = v_tok_meta[slot_idx * 2u + 1u];
+                let word = v_packed[slot_idx * p.d8 + w_idx];
+                let nib = f32((word >> bit_sh) & 15u);
+                acc = acc + sh_scores[k] * (vmin + vsc * nib);
+            }
+            sh_out[di] = acc;
+            di = di + 64u;
+        }
+        workgroupBarrier();
+    }
+
+    let inv_sum = 1.0 / max(run_sum, 1e-20);
+    di = tid;
+    while (di < p.d) {
+        out_buf[q_off + di] = sh_out[di] * inv_sum;
+        di = di + 64u;
+    }
+}
+"#;
