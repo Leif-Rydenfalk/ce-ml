@@ -695,6 +695,7 @@ where
                 KvCacheKind::PreallocFlash { .. }
                     | KvCacheKind::QuantizedInt8 { .. }
                     | KvCacheKind::TurboQuantGpu { .. }
+                    | KvCacheKind::BasinQuest { .. }
             ) {
                 if let Ok(mut pool) = state.kv_pool.lock() {
                     let _ = pool.insert_session(sid.clone(), cache);

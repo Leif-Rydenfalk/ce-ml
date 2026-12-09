@@ -1168,6 +1168,27 @@ fn turbo_quant_3bit(z: f32) -> u32 {
     best_i
 }
 
+const TURBO_LLOYD_4BIT: [f32; 16] = [
+    -2.7326, -2.0690, -1.6180, -1.2562,
+    -0.9424, -0.6568, -0.3881, -0.1284,
+     0.1284,  0.3881,  0.6568,  0.9424,
+     1.2562,  1.6180,  2.0690,  2.7326,
+];
+
+#[inline]
+fn turbo_quant_4bit(z: f32) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_d = f32::INFINITY;
+    for (i, &c) in TURBO_LLOYD_4BIT.iter().enumerate() {
+        let d = (z - c).abs();
+        if d < best_d {
+            best_d = d;
+            best_i = i as u32;
+        }
+    }
+    best_i
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct KvTurboQuantWriteParams {
@@ -1233,7 +1254,7 @@ pub fn kv_turboquant_write(
         )));
     }
     let d8 = d / 8;
-    let v_words = (d + 9) / 10;
+    let v_words = d8;
     let k_raw = src_k.raw();
     let v_raw = src_v.raw();
     match (
@@ -1341,15 +1362,15 @@ pub fn kv_turboquant_write(
                         let v_sq: f32 = buf_a.iter().map(|x| x * x).sum();
                         let v_sigma = (v_sq / d as f32).sqrt().max(1e-7);
                         for j in 0..d {
-                            idx_a[j] = turbo_quant_3bit(buf_a[j] / v_sigma);
+                            idx_a[j] = turbo_quant_4bit(buf_a[j] / v_sigma);
                         }
                         let v_dst = slot_idx * v_words;
                         for g in 0..v_words {
                             let mut word = 0u32;
-                            for r in 0..10 {
-                                let dim = g * 10 + r;
+                            for r in 0..8 {
+                                let dim = g * 8 + r;
                                 if dim < d {
-                                    word |= (idx_a[dim] & 7) << (r * 3);
+                                    word |= (idx_a[dim] & 15) << (r * 4);
                                 }
                             }
                             vp[v_dst + g] = word;
@@ -1426,7 +1447,7 @@ pub fn flash_decode_attn_turboquant(
     scale: f32,
 ) -> Result<Tensor> {
     let d8 = d / 8;
-    let v_words = (d + 9) / 10;
+    let v_words = d8;
     let q_raw = q.raw();
     let out_shape = Shape::new(vec![b, h_q, 1, d]);
     match (
@@ -1545,9 +1566,9 @@ pub fn flash_decode_attn_turboquant(
                             let wp = p * mv[slot_idx * 3 + 2];
                             let v_off = slot_idx * v_words;
                             for di in 0..d {
-                                let word = vp[v_off + di / 10];
-                                let idx3 = ((word >> ((di % 10) * 3)) & 7) as usize;
-                                v_acc[di] += wp * TURBO_LLOYD_3BIT[idx3];
+                                let word = vp[v_off + (di >> 3)];
+                                let idx4 = ((word >> ((di & 7) << 2)) & 15) as usize;
+                                v_acc[di] += wp * TURBO_LLOYD_4BIT[idx4];
                             }
                         }
                     }

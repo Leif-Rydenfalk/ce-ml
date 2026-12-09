@@ -1278,6 +1278,13 @@ var<private> LLOYD: array<f32, 8> = array<f32, 8>(
      0.2450942,  0.7560053,  1.3439093,  2.1519457
 );
 
+var<private> LLOYD4: array<f32, 16> = array<f32, 16>(
+    -2.7326, -2.0690, -1.6180, -1.2562,
+    -0.9424, -0.6568, -0.3881, -0.1284,
+     0.1284,  0.3881,  0.6568,  0.9424,
+     1.2562,  1.6180,  2.0690,  2.7326
+);
+
 var<workgroup> sh_a: array<f32, 256>;
 var<workgroup> sh_b: array<f32, 256>;
 var<workgroup> sh_idx: array<u32, 256>;
@@ -1296,6 +1303,19 @@ fn quant_3bit(z: f32) -> u32 {
     var best_d: f32 = 1e30;
     for (var i: u32 = 0u; i < 8u; i = i + 1u) {
         let dist = abs(z - LLOYD[i]);
+        if (dist < best_d) {
+            best_d = dist;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+fn quant_4bit(z: f32) -> u32 {
+    var best_i: u32 = 0u;
+    var best_d: f32 = 1e30;
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        let dist = abs(z - LLOYD4[i]);
         if (dist < best_d) {
             best_d = dist;
             best_i = i;
@@ -1511,7 +1531,7 @@ fn main(
 
     j = tid;
     while (j < p.d) {
-        sh_idx[j] = quant_3bit(sh_a[j] / v_sigma);
+        sh_idx[j] = quant_4bit(sh_a[j] / v_sigma);
         j = j + 64u;
     }
     workgroupBarrier();
@@ -1520,10 +1540,10 @@ fn main(
     g = tid;
     while (g < p.v_words) {
         var word: u32 = 0u;
-        for (var r: u32 = 0u; r < 10u; r = r + 1u) {
-            let dim = g * 10u + r;
+        for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+            let dim = g * 8u + r;
             if (dim < p.d) {
-                word = word | ((sh_idx[dim] & 7u) << (r * 3u));
+                word = word | ((sh_idx[dim] & 15u) << (r * 4u));
             }
         }
         v_packed[v_dst + g] = word;
@@ -1575,6 +1595,13 @@ struct Params {
 var<private> LLOYD: array<f32, 8> = array<f32, 8>(
     -2.1519457, -1.3439093, -0.7560053, -0.2450942,
      0.2450942,  0.7560053,  1.3439093,  2.1519457
+);
+
+var<private> LLOYD4: array<f32, 16> = array<f32, 16>(
+    -2.7326, -2.0690, -1.6180, -1.2562,
+    -0.9424, -0.6568, -0.3881, -0.1284,
+     0.1284,  0.3881,  0.6568,  0.9424,
+     1.2562,  1.6180,  2.0690,  2.7326
 );
 
 var<workgroup> sh_q_rot: array<f32, 256>;
@@ -1767,12 +1794,12 @@ fn main(
         run_max = new_max;
         workgroupBarrier();
 
-        // Accumulate rotated V directly in WHT space
+        // Accumulate rotated V directly in WHT space (4-bit Gaussian Lloyd-Max, zero-division bitshift unpack!)
         di = tid;
         while (di < p.d) {
             var acc = sh_out[di] * alpha;
-            let w_idx = di / 10u;
-            let bit_sh = (di % 10u) * 3u;
+            let w_idx = di >> 3u;
+            let bit_sh = (di & 7u) << 2u;
             for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
                 let tk = t_start + k;
                 let tk_sink = tk < p.sink_len;
@@ -1790,8 +1817,8 @@ fn main(
                     let slot_idx = slot_base + tk;
                     let v_sigma = tq_meta[slot_idx * 3u + 2u];
                     let word = v_packed[slot_idx * p.v_words + w_idx];
-                    let idx3 = (word >> bit_sh) & 7u;
-                    acc = acc + sh_scores[k] * v_sigma * LLOYD[idx3];
+                    let idx4 = (word >> bit_sh) & 15u;
+                    acc = acc + sh_scores[k] * v_sigma * LLOYD4[idx4];
                 }
             }
             sh_out[di] = acc;

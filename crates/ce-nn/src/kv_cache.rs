@@ -375,7 +375,7 @@ impl SmartLayerKvCache {
                 recent_fp_len,
             } => {
                 let d8 = head_dim / 8;
-                let v_words = (head_dim + 9) / 10;
+                let v_words = d8;
                 let slots = batch * h_kv * capacity;
                 let exact_elems = batch * h_kv * (sink_len + recent_fp_len).max(1) * head_dim;
                 Self::TurboQuantGpu {
@@ -501,7 +501,7 @@ impl SmartLayerKvCache {
                 ..
             } => {
                 let d8 = d / 8;
-                let v_words = (d + 9) / 10;
+                let v_words = d8;
                 let bytes_per_slot = (d8 + v_words + 3) * 4;
                 let stream_cap = sink_len + stream_win;
                 let exact_cap = sink_len + recent_fp_len;
@@ -1192,8 +1192,9 @@ impl SmartLayerKvCache {
                 recent_fp_len: *recent_fp_len,
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
+            Self::BasinQuest(l) => Ok(SwappedLayerKv::BasinQuest(l.clone())),
             _ => Err(TensorError::InvalidArg(
-                "swap_out_to_ram supports PreallocFlash, QuantizedInt8, and TurboQuantGpu caches".into(),
+                "swap_out_to_ram supports PreallocFlash, QuantizedInt8, TurboQuantGpu, and BasinQuest caches".into(),
             )),
         }
     }
@@ -1270,6 +1271,7 @@ impl SmartLayerKvCache {
                 recent_fp_len: *recent_fp_len,
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
+            SwappedLayerKv::BasinQuest(l) => Ok(Self::BasinQuest(l.clone())),
         }
     }
 }
@@ -1313,6 +1315,7 @@ pub enum SwappedLayerKv {
         recent_fp_len: usize,
         retrieval_mask_bits: u32,
     },
+    BasinQuest(BasinQuestLayer),
 }
 
 impl SwappedLayerKv {
@@ -1334,6 +1337,7 @@ impl SwappedLayerKv {
                 sink_v,
                 ..
             } => (k_packed.len() + v_packed.len() + meta.len() + sink_k.len() + sink_v.len()) * 4,
+            Self::BasinQuest(l) => l.host_ram_bytes() + l.active_vram_bytes(),
         }
     }
 }
@@ -1451,7 +1455,7 @@ impl SmartKvCache {
     ) -> Self {
         let h_kv = retrieval_masks.first().map(|m| m.len()).unwrap_or(1);
         let d8 = head_dim / 8;
-        let v_words = (head_dim + 9) / 10;
+        let v_words = d8;
         let slots = h_kv * capacity;
         let exact_elems = h_kv * (sink_len + recent_fp_len).max(1) * head_dim;
         let layers = retrieval_masks

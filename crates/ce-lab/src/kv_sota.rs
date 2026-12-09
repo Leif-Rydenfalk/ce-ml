@@ -717,10 +717,11 @@ pub fn run_basin_long_ctx_bench(
     let n_end = tok.encode(&format!("{cal_before}{cal_needle}")).len();
     let cal_ids = tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
     let (duo_mask, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.333))?;
+    let (duo_mask_50, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.50))?;
 
     println!("\n==================================================================================================================================");
     println!(
-        "  LONG-CONTEXT ({prefill_len}+{eval_len} tok) BASINKV/OASISKV (WHT-INT4) vs TURBOQUANT-GPU SHOOTOUT ({})",
+        "  LONG-CONTEXT ({prefill_len}+{eval_len} tok) BASINKV/OASISKV (WHT-INT4) vs TURBOQUANT-GPU (4b V) SHOOTOUT ({})",
         device.name()
     );
     println!("==================================================================================================================================");
@@ -747,7 +748,7 @@ pub fn run_basin_long_ctx_bench(
             }),
         ),
         (
-            "TurboQuant-GPU WGSL (4+32)",
+            "TurboQuant-GPU 4bV (4+32)",
             Box::new({
                 let d = dev.clone();
                 move || {
@@ -765,7 +766,15 @@ pub fn run_basin_long_ctx_bench(
             }),
         ),
         (
-            "Duo+TurboQuant-GPU (33%,4+32)",
+            "Duo+TQ-GPU (50%, w=128, 4+32)",
+            Box::new({
+                let d = dev.clone();
+                let m = duo_mask_50.clone();
+                move || model.new_duo_turboquant_gpu_cache(cap, 4, 128, 32, &m, &d)
+            }),
+        ),
+        (
+            "Duo+TQ-GPU (33%, w=32, 4+32)",
             Box::new({
                 let d = dev.clone();
                 let m = duo_mask.clone();
