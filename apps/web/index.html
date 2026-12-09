@@ -57,11 +57,11 @@
         <label class="field">
           <span>KV cache</span>
           <select id="kvSelect">
-            <option value="int8" selected>INT8 Quantized (4x smaller)</option>
-            <option value="duo_turboquant">Duo + TurboQuant-GPU (3b+QJL, 18x @4K)</option>
-            <option value="turboquant_gpu">TurboQuant-GPU WGSL (3b+QJL, 4+32)</option>
-            <option value="kivi_q4">KIVI-Q4 Asymmetric (per-ch K / per-tok V)</option>
-            <option value="basin_quest">BasinKV / Quest (CPU INT8 offload)</option>
+            <option value="kivi_q4" selected>KIVI-Q4-GPU WGSL (5.6x @2K, +0.17 dPPL)</option>
+            <option value="basin_quest">BasinKV-GPU WHT-INT4 (9.8x @2K, +0.10 dPPL)</option>
+            <option value="duo_turboquant">Duo + TurboQuant-GPU (32.9x pooled, 3/3 NIAH)</option>
+            <option value="turboquant_gpu">TurboQuant-GPU 4bV WGSL (6.1x @2K)</option>
+            <option value="int8">INT8 Quantized WGSL (3.8x, lossless)</option>
             <option value="h2o_int8">H2O + Sink INT8</option>
             <option value="prealloc_flash">FP32 Prealloc Flash</option>
             <option value="paged">PagedAttention (block=16)</option>
@@ -122,6 +122,16 @@
           <div><dt>Focus exit loops</dt><dd id="inspMathLoops" class="mono">-</dd></div>
           <div><dt>Reasoning trace</dt><dd id="inspMathTrace" class="mono trace-wrap">-</dd></div>
           <div><dt>Saccade pages</dt><dd id="inspFocusPages" class="mono">Full prompt</dd></div>
+        </dl>
+      </div>
+
+      <div class="inspector-block">
+        <h2>AgentKvPool (Prefix + RAM)</h2>
+        <dl class="kv-list">
+          <div><dt>GPU / RAM sessions</dt><dd id="inspPoolSlots" class="mono">-</dd></div>
+          <div><dt>Shared prefix hits</dt><dd id="inspPoolHits" class="mono">-</dd></div>
+          <div><dt>RAM swaps (out/in)</dt><dd id="inspPoolSwaps" class="mono">-</dd></div>
+          <div><dt>Pool VRAM / RAM</dt><dd id="inspPoolMem" class="mono">-</dd></div>
         </dl>
       </div>
 

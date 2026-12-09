@@ -3,12 +3,14 @@ import {
   fetchHealth,
   fetchInfo,
   fetchPlato,
+  fetchPoolStats,
   fetchSparse,
   streamChat,
   triggerAwakeStep,
 } from '/api.js';
 
 const STORAGE_KEY = 'ceml_chat_history_v1';
+const SESSION_KEY = 'ceml_session_id_v1';
 
 const el = {
   tabs: [...document.querySelectorAll('.tab-item')],
@@ -49,6 +51,10 @@ const el = {
   inspParams: document.getElementById('inspParams'),
   inspPlatoCos: document.getElementById('inspPlatoCos'),
   inspSparseSplit: document.getElementById('inspSparseSplit'),
+  inspPoolSlots: document.getElementById('inspPoolSlots'),
+  inspPoolHits: document.getElementById('inspPoolHits'),
+  inspPoolSwaps: document.getElementById('inspPoolSwaps'),
+  inspPoolMem: document.getElementById('inspPoolMem'),
 
   platoTelemetry: document.getElementById('platoTelemetry'),
   sparseTelemetry: document.getElementById('sparseTelemetry'),
@@ -57,8 +63,23 @@ const el = {
 };
 
 let history = loadHistory();
+let sessionId = loadOrCreateSessionId();
 let activeAbort = null;
 let backendReady = false;
+
+function newSessionId() {
+  const id = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  try { localStorage.setItem(SESSION_KEY, id); } catch { /* ignore */ }
+  return id;
+}
+
+function loadOrCreateSessionId() {
+  try {
+    const existing = localStorage.getItem(SESSION_KEY);
+    if (existing) return existing;
+  } catch { /* ignore */ }
+  return newSessionId();
+}
 
 function loadHistory() {
   try {
@@ -177,7 +198,7 @@ function updateInspectorDone(done) {
 
 async function pollStatus() {
   try {
-    const [health, info] = await Promise.all([fetchHealth(), fetchInfo()]);
+    const [health, info, pool] = await Promise.all([fetchHealth(), fetchInfo(), fetchPoolStats()]);
     backendReady = Boolean(health.models_ready);
 
     if (health.phase === 'ready') {
@@ -204,6 +225,15 @@ async function pollStatus() {
     el.inspParams.textContent = info.params > 0 ? `${(info.params / 1e6).toFixed(1)}M` : 'Loading...';
     el.inspPlatoCos.textContent = info.plato_t1_t2_cos > 0 ? info.plato_t1_t2_cos.toFixed(3) : 'Calibrating...';
     el.inspSparseSplit.textContent = `${info.sparse_fast_135m} fast / ${info.sparse_escalated_360m} esc`;
+
+    if (pool && el.inspPoolSlots) {
+      el.inspPoolSlots.textContent = `${pool.active_gpu_sessions} GPU / ${pool.idle_ram_sessions} RAM`;
+      el.inspPoolHits.textContent = String(pool.prefix_hits ?? 0);
+      el.inspPoolSwaps.textContent = `${pool.swap_outs ?? 0} out / ${pool.swap_ins ?? 0} in`;
+      const vMb = ((pool.gpu_vram_bytes ?? 0) / (1024 * 1024)).toFixed(2);
+      const rMb = ((pool.cpu_ram_bytes ?? 0) / (1024 * 1024)).toFixed(2);
+      el.inspPoolMem.textContent = `${vMb} MB / ${rMb} MB`;
+    }
 
     el.sendBtn.disabled = !backendReady || Boolean(activeAbort);
   } catch {
@@ -277,6 +307,7 @@ async function sendPrompt(text) {
   el.stopBtn.hidden = false;
 
   const payload = {
+    session_id: sessionId,
     messages: history.map(({ role, content }) => ({ role, content })),
     mode: el.modeSelect.value,
     kv_cache: el.kvSelect.value,
@@ -306,7 +337,7 @@ async function sendPrompt(text) {
           const vramKb = done.vram_bytes > 0 ? ` | ${(done.vram_bytes / 1024).toFixed(0)} KB KV` : '';
           const metaStr = `${label} | ${done.tokens} tok @ ${done.tok_per_sec.toFixed(1)} tok/s | TTFT ${done.ttft_ms} ms${vramKb}`;
           assistantNode.metaEl.textContent = metaStr;
-          history.push({ role: 'assistant', content: replyAccum.trim(), meta: metaStr });
+          history.push({ role: 'assistant', content: replyAccum, meta: metaStr });
           saveHistory();
         },
         onError(err) {
@@ -376,6 +407,7 @@ el.stopBtn.addEventListener('click', () => {
 el.clearChatBtn.addEventListener('click', () => {
   if (activeAbort) activeAbort.abort();
   history = [];
+  sessionId = newSessionId();
   saveHistory();
   renderMessages();
 });

@@ -588,18 +588,23 @@ where
             let tok = sampler.sample(&last[..vocab], &hist);
             (prev_360, c, tok)
         } else if req.mode == "smollm2"
-            && req.kv_cache == "duo_turboquant"
+            && (req.kv_cache == "duo_turboquant" || req.kv_cache == "kivi_q4")
             && !models.default_sys_prefix_ids.is_empty()
             && prompt_ids.len() > models.default_sys_prefix_ids.len()
             && prompt_ids.starts_with(&models.default_sys_prefix_ids)
         {
+            let (prefix_key, fork_route) = if req.kv_cache == "kivi_q4" {
+                ("default-sys-kivi", "prefix_fork_135m_kivi_q4")
+            } else {
+                ("default-sys-duo", "prefix_fork_135m_duo_tq")
+            };
             let forked_opt = state
                 .kv_pool
                 .lock()
                 .ok()
-                .and_then(|mut p| p.clone_prefix("default-sys-duo").ok().flatten());
+                .and_then(|mut p| p.clone_prefix(prefix_key).ok().flatten());
             if let Some(mut c135) = forked_opt {
-                route_name = "prefix_fork_135m_duo_tq".into();
+                route_name = fork_route.into();
                 on_route(&route_name, None);
                 let suffix = &prompt_ids[models.default_sys_prefix_ids.len()..];
                 let last = models
@@ -621,8 +626,10 @@ where
             }
         } else if req.mode == "brain" || req.mode == "moe" {
             let mut c135 = make_135_cache();
-            let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
-            let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+            let last135 = models
+                .smol_model
+                .forward_with_smart_cache_last(&prompt_ids, 1, prompt_ids.len(), &mut c135)?
+                .to_vec()?;
             let (margin, _, _, _) = logit_stats(&last135[..vocab]);
             margin_out = Some(margin);
 
@@ -723,7 +730,9 @@ where
     let total_ms = t0.elapsed().as_millis() as u64;
     let dt = t0.elapsed().as_secs_f32().max(1e-5);
     let tps = generated.len().max(1) as f32 / dt;
-    let full_reply = models.smol_tok.decode(&generated).trim().to_string();
+    // Preserve exact decoded text (no destructive .trim()) so multi-turn ChatML re-tokenization
+    // matches `session_tokens` bit-for-bit and hits `resumed_*_pool` cleanly!
+    let full_reply = models.smol_tok.decode(&generated);
 
     state.tokens_generated.fetch_add(generated.len(), Ordering::Relaxed);
     state.last_tps_x10.store((tps * 10.0) as u64, Ordering::Relaxed);
@@ -895,7 +904,7 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                             &st.device,
                         );
                         if no_grad(|| {
-                            smol_model.forward_with_smart_cache(
+                            smol_model.forward_with_smart_cache_last(
                                 &default_sys_prefix_ids,
                                 1,
                                 default_sys_prefix_ids.len(),
@@ -906,6 +915,31 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                         {
                             if let Ok(mut pool) = st.kv_pool.lock() {
                                 pool.register_prefix("default-sys-duo", root_cache);
+                            }
+                        }
+                    }
+                    if !default_sys_prefix_ids.is_empty() {
+                        let mut kivi_root = smol_model.new_smart_cache(
+                            KvCacheKind::KiviQ4Gpu {
+                                capacity: 512,
+                                sink_len: 4,
+                                group_size: 32,
+                            },
+                            1,
+                            &st.device,
+                        );
+                        if no_grad(|| {
+                            smol_model.forward_with_smart_cache_last(
+                                &default_sys_prefix_ids,
+                                1,
+                                default_sys_prefix_ids.len(),
+                                &mut kivi_root,
+                            )
+                        })
+                        .is_ok()
+                        {
+                            if let Ok(mut pool) = st.kv_pool.lock() {
+                                pool.register_prefix("default-sys-kivi", kivi_root);
                             }
                         }
                     }

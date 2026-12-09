@@ -27,6 +27,12 @@ export async function fetchAwake() {
   return res.json();
 }
 
+export async function fetchPoolStats() {
+  const res = await fetch('/api/pool/stats');
+  if (!res.ok) return null;
+  return res.json();
+}
+
 export async function triggerAwakeStep() {
   const res = await fetch('/api/awake/step', { method: 'POST', body: '{}' });
   if (!res.ok) {
