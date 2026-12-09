@@ -1861,6 +1861,35 @@ fn main(
 }
 "#;
 
+/// Zero-readback GPU single-token append into BasinKV's exact FP32 slab (`[H_kv, 2, exact_cap, D]`).
+/// Writes both K and V for all `h_kv` heads at `dst_slot` in a single tiny compute dispatch!
+pub const KV_BASIN_APPEND_EXACT: &str = r#"
+struct Params {
+    h_kv: u32,
+    d: u32,
+    exact_cap: u32,
+    dst_slot: u32,
+}
+
+@group(0) @binding(0) var<storage, read> src_k: array<f32>;
+@group(0) @binding(1) var<storage, read> src_v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> exact_kv: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = p.h_kv * p.d;
+    if (idx >= total || p.dst_slot >= p.exact_cap) { return; }
+    let h = idx / p.d;
+    let di = idx % p.d;
+    let k_dst = ((h * 2u) * p.exact_cap + p.dst_slot) * p.d + di;
+    let v_dst = ((h * 2u + 1u) * p.exact_cap + p.dst_slot) * p.d + di;
+    exact_kv[k_dst] = src_k[idx];
+    exact_kv[v_dst] = src_v[idx];
+}
+"#;
+
 /// Fused GPU **BasinKV / OasisKV Flash-Decode Attention** over:
 /// 1. Exact FP32 sinks + recent window (`exact_kv`: `[H_kv, 2, exact_cap, D]`), and
 /// 2. Bounded `O(1)` GPU hot-page slab of **WHT-INT4 packed cold pages** (`hot_kv_q4`:

@@ -782,7 +782,7 @@ pub fn run_basin_long_ctx_bench(
             }),
         ),
         (
-            "BasinKV WHT-INT4 (256-tok VRAM)",
+            "BasinKV-GPU WHT-INT4 (s=1)",
             Box::new({
                 let d = dev.clone();
                 move || {
@@ -794,6 +794,24 @@ pub fn run_basin_long_ctx_bench(
                         1,
                         &d,
                     )
+                }
+            }),
+        ),
+        (
+            "BasinKV-GPU WHT-INT4 (s=4)",
+            Box::new({
+                let d = dev.clone();
+                move || {
+                    let mut c = model.new_smart_cache(
+                        KvCacheKind::BasinQuest {
+                            vram_budget: 256,
+                            block_size: 16,
+                        },
+                        1,
+                        &d,
+                    );
+                    c.set_basin_quest_stride(4);
+                    c
                 }
             }),
         ),

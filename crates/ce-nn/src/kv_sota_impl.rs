@@ -606,6 +606,7 @@ struct QuestCpuBlock {
 
 #[derive(Debug)]
 struct BasinGpuSlab {
+    device: Device,
     exact_kv: DeviceF32Buf,
     hot_kv_q4: DeviceU32Buf,
     hot_kv_sc: DeviceF32Buf,
@@ -613,6 +614,9 @@ struct BasinGpuSlab {
     hot_cap: usize,
     synced_seq: usize,
     synced_sinks: usize,
+    /// Number of recent tokens appended directly on GPU via `KV_BASIN_APPEND_EXACT`
+    /// that have not yet been flushed back to CPU `recent_k`/`recent_v`.
+    gpu_pending_recent: usize,
     /// Per-KV-head GPU slab slot -> resident cold block ID (`Option<usize>`)
     slot_block_id: Vec<Vec<Option<usize>>>,
 }
@@ -623,26 +627,15 @@ struct BasinHotCache {
     hot_pages: Vec<Vec<usize>>,
     pub vram_hits: usize,
     pub pcie_fetches: usize,
+    steps_since_rescore: usize,
+    last_n_blocks: usize,
     gpu_slab: Option<BasinGpuSlab>,
 }
 
 #[derive(Debug)]
 struct SyncBasinHotCache(std::sync::Mutex<BasinHotCache>);
 
-impl Clone for SyncBasinHotCache {
-    fn clone(&self) -> Self {
-        let g = self.0.lock().unwrap();
-        // Do NOT clone GPU slab on fork/swap_out — lazily re-hydrates on GPU upon next decode!
-        Self(std::sync::Mutex::new(BasinHotCache {
-            hot_pages: g.hot_pages.clone(),
-            vram_hits: g.vram_hits,
-            pcie_fetches: g.pcie_fetches,
-            gpu_slab: None,
-        }))
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BasinQuestLayer {
     pub h_kv: usize,
     pub d: usize,
@@ -651,12 +644,62 @@ pub struct BasinQuestLayer {
     pub sink_len: usize,
     pub recent_len: usize,
     pub seq_len: usize,
+    /// Quest rescoring cadence in decode steps (`1` = exact every step; `4` = async temporal cache).
+    pub quest_stride: usize,
     sink_k: Vec<Vec<f32>>,
     sink_v: Vec<Vec<f32>>,
     recent_k: Vec<Vec<f32>>,
     recent_v: Vec<Vec<f32>>,
     cpu_blocks: Vec<Vec<QuestCpuBlock>>,
     hot_cache: SyncBasinHotCache,
+}
+
+impl Clone for BasinQuestLayer {
+    fn clone(&self) -> Self {
+        let mut recent_k = self.recent_k.clone();
+        let mut recent_v = self.recent_v.clone();
+        let g = self.hot_cache.0.lock().unwrap();
+        // Flush any zero-readback GPU-appended recent tokens into the cloned host buffers!
+        if let Some(ref slab) = g.gpu_slab {
+            if slab.gpu_pending_recent > 0 {
+                if let Ok(host_exact) = slab.exact_kv.to_host_vec(&slab.device) {
+                    let n_sink = self.sink_k[0].len() / self.d;
+                    let n_rec_host = self.recent_k[0].len() / self.d;
+                    let start_tok = n_sink + n_rec_host;
+                    let pend = slab.gpu_pending_recent;
+                    for hkv in 0..self.h_kv {
+                        let k_off = ((hkv * 2) * slab.exact_cap + start_tok) * self.d;
+                        let v_off = ((hkv * 2 + 1) * slab.exact_cap + start_tok) * self.d;
+                        recent_k[hkv].extend_from_slice(&host_exact[k_off..k_off + pend * self.d]);
+                        recent_v[hkv].extend_from_slice(&host_exact[v_off..v_off + pend * self.d]);
+                    }
+                }
+            }
+        }
+        Self {
+            h_kv: self.h_kv,
+            d: self.d,
+            vram_budget: self.vram_budget,
+            block_size: self.block_size,
+            sink_len: self.sink_len,
+            recent_len: self.recent_len,
+            seq_len: self.seq_len,
+            quest_stride: self.quest_stride,
+            sink_k: self.sink_k.clone(),
+            sink_v: self.sink_v.clone(),
+            recent_k,
+            recent_v,
+            cpu_blocks: self.cpu_blocks.clone(),
+            hot_cache: SyncBasinHotCache(std::sync::Mutex::new(BasinHotCache {
+                hot_pages: g.hot_pages.clone(),
+                vram_hits: g.vram_hits,
+                pcie_fetches: g.pcie_fetches,
+                steps_since_rescore: 0,
+                last_n_blocks: 0,
+                gpu_slab: None,
+            })),
+        }
+    }
 }
 
 impl BasinQuestLayer {
@@ -671,6 +714,7 @@ impl BasinQuestLayer {
             sink_len,
             recent_len,
             seq_len: 0,
+            quest_stride: 1,
             sink_k: vec![Vec::new(); h_kv],
             sink_v: vec![Vec::new(); h_kv],
             recent_k: vec![Vec::new(); h_kv],
@@ -680,6 +724,8 @@ impl BasinQuestLayer {
                 hot_pages: vec![Vec::new(); h_kv],
                 vram_hits: 0,
                 pcie_fetches: 0,
+                steps_since_rescore: 0,
+                last_n_blocks: 0,
                 gpu_slab: None,
             })),
         }
@@ -769,9 +815,66 @@ impl BasinQuestLayer {
         });
     }
 
+    fn flush_gpu_pending_to_host(&mut self) -> Result<()> {
+        let mut hc = self.hot_cache.0.lock().unwrap();
+        if let Some(ref mut slab) = hc.gpu_slab {
+            if slab.gpu_pending_recent > 0 {
+                let host_exact = slab.exact_kv.to_host_vec(&slab.device)?;
+                let n_sink = self.sink_k[0].len() / self.d;
+                let n_rec_host = self.recent_k[0].len() / self.d;
+                let start_tok = n_sink + n_rec_host;
+                let pend = slab.gpu_pending_recent;
+                for hkv in 0..self.h_kv {
+                    let k_off = ((hkv * 2) * slab.exact_cap + start_tok) * self.d;
+                    let v_off = ((hkv * 2 + 1) * slab.exact_cap + start_tok) * self.d;
+                    self.recent_k[hkv]
+                        .extend_from_slice(&host_exact[k_off..k_off + pend * self.d]);
+                    self.recent_v[hkv]
+                        .extend_from_slice(&host_exact[v_off..v_off + pend * self.d]);
+                }
+                slab.gpu_pending_recent = 0;
+            }
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, new_k: &Tensor, new_v: &Tensor) -> Result<()> {
         let dims = new_k.dims();
         let (_b, h_kv, t_new, d) = (dims[0], dims[1], dims[2], dims[3]);
+
+        // FAST ZERO-READBACK GPU APPEND PATH (15 out of 16 decode tokens!):
+        // Appends directly into `slab.exact_kv` on GPU without touching CPU RAM or stalling the pipeline!
+        if t_new == 1 && matches!(new_k.device(), Device::Gpu(_)) && self.seq_len >= self.sink_len {
+            let mut hc = self.hot_cache.0.lock().unwrap();
+            if let Some(ref mut slab) = hc.gpu_slab {
+                let n_sink = self.sink_k[0].len() / d;
+                let n_rec_host = self.recent_k[0].len() / d;
+                let n_rec_total = n_rec_host + slab.gpu_pending_recent;
+                let dst_slot = n_sink + n_rec_total;
+                if slab.synced_seq == self.seq_len
+                    && n_rec_total + 1 < self.recent_len + self.block_size
+                    && dst_slot < slab.exact_cap
+                {
+                    kv_ops::kv_basin_append_exact(
+                        new_k,
+                        new_v,
+                        &mut slab.exact_kv,
+                        h_kv,
+                        d,
+                        slab.exact_cap,
+                        dst_slot,
+                    )?;
+                    slab.gpu_pending_recent += 1;
+                    slab.synced_seq += 1;
+                    self.seq_len += 1;
+                    return Ok(());
+                }
+            }
+        }
+
+        // Flush any GPU-pending recent tokens back to host once per `block_size` (or prefill)
+        self.flush_gpu_pending_to_host()?;
+
         let kv = new_k.to_vec()?;
         let vv = new_v.to_vec()?;
         for t in 0..t_new {
@@ -807,8 +910,50 @@ impl BasinQuestLayer {
             .max(1);
         let n_blocks = self.cpu_blocks.first().map(|v| v.len()).unwrap_or(0);
 
+        // 0. ULTRA-FAST ZERO-READBACK GPU TEMPORAL CACHE PATH (when quest_stride > 1):
+        //    Skips `q.to_vec()` and Quest rescoring on `(quest_stride - 1) / quest_stride` decode
+        //    steps, executing 100% on GPU inside the unbroken command batch with ZERO pipeline stalls!
+        if matches!(dev, Device::Gpu(_)) && d.is_power_of_two() && (8..=256).contains(&d) {
+            let mut hc = self.hot_cache.0.lock().unwrap();
+            let can_reuse_hot = self.quest_stride > 1
+                && n_blocks > 0
+                && hc.steps_since_rescore > 0
+                && hc.steps_since_rescore < self.quest_stride
+                && hc.last_n_blocks == n_blocks
+                && hc
+                    .gpu_slab
+                    .as_ref()
+                    .map(|s| s.synced_seq == self.seq_len)
+                    .unwrap_or(false);
+            if can_reuse_hot {
+                let n_sink = self.sink_k[0].len() / d;
+                let n_rec_host = self.recent_k[0].len() / d;
+                let active_blocks = n_blocks.min(top_k_blocks);
+                let n_hot = active_blocks * self.block_size;
+                let slab = hc.gpu_slab.as_ref().unwrap();
+                let n_exact = n_sink + n_rec_host + slab.gpu_pending_recent;
+                let out = kv_ops::flash_decode_attn_basin_wht4(
+                    q,
+                    &slab.exact_kv,
+                    &slab.hot_kv_q4,
+                    &slab.hot_kv_sc,
+                    1,
+                    h_q,
+                    self.h_kv,
+                    d,
+                    slab.exact_cap,
+                    n_exact,
+                    slab.hot_cap,
+                    n_hot,
+                    scale,
+                )?;
+                hc.vram_hits += active_blocks * self.h_kv;
+                hc.steps_since_rescore += 1;
+                return Ok(out);
+            }
+        }
+
         // 1. GQA-grouped Quest upper-bound block selection in WHT space (tiny O(n_blocks) scan!)
-        //    Only reads `q` onto CPU when cold blocks actually exist to score; otherwise zero CPU work!
         let mut head_selected: Vec<Vec<usize>> = vec![Vec::new(); self.h_kv];
         let mut qv_opt: Option<Vec<f32>> = None;
         if n_blocks > 0 || !matches!(dev, Device::Gpu(_)) {
@@ -844,13 +989,13 @@ impl BasinQuestLayer {
             let exact_cap = (self.sink_len + self.recent_len + self.block_size).max(1);
             let hot_cap = (top_k_blocks * self.block_size).max(1);
             let n_sink = self.sink_k[0].len() / d;
-            let n_rec = self.recent_k[0].len() / d;
-            let n_exact = n_sink + n_rec;
+            let n_rec_host = self.recent_k[0].len() / d;
             let n_hot = n_blocks.min(top_k_blocks) * self.block_size;
 
             let mut hc = self.hot_cache.0.lock().unwrap();
             if hc.gpu_slab.is_none() {
                 hc.gpu_slab = Some(BasinGpuSlab {
+                    device: dev.clone(),
                     exact_kv: DeviceF32Buf::zeros(self.h_kv * 2 * exact_cap * d, &dev),
                     hot_kv_q4: DeviceU32Buf::zeros(self.h_kv * 2 * hot_cap * d8, &dev),
                     hot_kv_sc: DeviceF32Buf::zeros(self.h_kv * 2 * hot_cap, &dev),
@@ -858,6 +1003,7 @@ impl BasinQuestLayer {
                     hot_cap,
                     synced_seq: usize::MAX,
                     synced_sinks: 0,
+                    gpu_pending_recent: 0,
                     slot_block_id: vec![vec![None; top_k_blocks]; self.h_kv],
                 });
             }
@@ -866,7 +1012,7 @@ impl BasinQuestLayer {
             let mut step_fetches = 0usize;
             let slab = hc.gpu_slab.as_mut().unwrap();
 
-            // 2a. Sync bounded exact sinks + recent window into GPU slab only when seq_len advanced
+            // 2a. Sync bounded exact sinks + recent window into GPU slab only when host-side append ran
             if slab.synced_seq != self.seq_len {
                 for hkv in 0..self.h_kv {
                     let k_base = (hkv * 2) * slab.exact_cap * d;
@@ -875,7 +1021,7 @@ impl BasinQuestLayer {
                         slab.exact_kv.write_slice_at(k_base, &self.sink_k[hkv], &dev)?;
                         slab.exact_kv.write_slice_at(v_base, &self.sink_v[hkv], &dev)?;
                     }
-                    if n_rec > 0 {
+                    if n_rec_host > 0 {
                         slab.exact_kv
                             .write_slice_at(k_base + n_sink * d, &self.recent_k[hkv], &dev)?;
                         slab.exact_kv
@@ -884,7 +1030,9 @@ impl BasinQuestLayer {
                 }
                 slab.synced_sinks = n_sink;
                 slab.synced_seq = self.seq_len;
+                slab.gpu_pending_recent = 0;
             }
+            let n_exact = n_sink + n_rec_host + slab.gpu_pending_recent;
 
             // 2b. Incremental PCIe upload: ONLY upload Quest-selected blocks NOT already hot in GPU slab!
             if n_hot > 0 {
@@ -898,7 +1046,6 @@ impl BasinQuestLayer {
                             continue;
                         }
                         step_fetches += 1;
-                        // Pick first slot whose block is no longer in `sel` (or empty)
                         let victim = (0..active_slots)
                             .find(|&s| match slab.slot_block_id[hkv][s] {
                                 None => true,
@@ -945,6 +1092,8 @@ impl BasinQuestLayer {
             )?;
             hc.vram_hits += step_hits;
             hc.pcie_fetches += step_fetches;
+            hc.steps_since_rescore = 1;
+            hc.last_n_blocks = n_blocks;
             hc.hot_pages = head_selected;
             return Ok(out);
         }

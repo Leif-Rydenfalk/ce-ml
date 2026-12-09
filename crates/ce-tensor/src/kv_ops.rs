@@ -1668,6 +1668,52 @@ pub fn flash_decode_attn_turboquant(
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct KvBasinAppendExactParams {
+    h_kv: u32,
+    d: u32,
+    exact_cap: u32,
+    dst_slot: u32,
+}
+
+/// Zero-readback GPU append of 1 token (`src_k`, `src_v`: `[1, H_kv, 1, D]`) into `exact_kv`
+/// (`[H_kv, 2, exact_cap, D]`) at slot `dst_slot`.
+pub fn kv_basin_append_exact(
+    src_k: &Tensor,
+    src_v: &Tensor,
+    exact_kv: &mut DeviceF32Buf,
+    h_kv: usize,
+    d: usize,
+    exact_cap: usize,
+    dst_slot: usize,
+) -> Result<()> {
+    let k_raw = src_k.raw();
+    let v_raw = src_v.raw();
+    match (&k_raw.device, &k_raw.storage, &v_raw.storage, exact_kv) {
+        (Device::Gpu(ctx), Storage::Gpu(kb), Storage::Gpu(vb), DeviceF32Buf::Gpu(ekvb)) => {
+            let params = KvBasinAppendExactParams {
+                h_kv: h_kv as u32,
+                d: d as u32,
+                exact_cap: exact_cap as u32,
+                dst_slot: dst_slot as u32,
+            };
+            ctx.dispatch(
+                "kv_basin_append_exact",
+                kv_kernels::KV_BASIN_APPEND_EXACT,
+                &[kb, vb, ekvb],
+                &params,
+                (div_ceil_u32(h_kv * d, 64), 1, 1),
+            );
+            Ok(())
+        }
+        _ => Err(TensorError::DeviceMismatch(
+            "src_kv".into(),
+            "basin_exact_kv".into(),
+        )),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct FlashDecodeBasinWht4Params {
     b: u32,
     h_q: u32,

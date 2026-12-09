@@ -1568,4 +1568,13 @@ impl SmartKvCache {
         }
         (hits, fetches)
     }
+
+    /// Configure BasinKV / OasisKV temporal Quest rescoring stride (`1` = exact every step, `4` = strided).
+    pub fn set_basin_quest_stride(&mut self, stride: usize) {
+        for l in &mut self.layers {
+            if let SmartLayerKvCache::BasinQuest(b) = l {
+                b.quest_stride = stride.max(1);
+            }
+        }
+    }
 }
