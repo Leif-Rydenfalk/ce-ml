@@ -634,6 +634,251 @@ pub fn run_pool_bench(
     Ok(())
 }
 
+/// Strict 1,024-token Needle-in-a-Haystack decode test (separate secret "6194", zero calibration overlap).
+fn eval_needle_long_ctx(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    make_cache: impl Fn() -> SmartKvCache,
+    depth_frac: f32,
+) -> Result<bool> {
+    let vocab = model.config.vocab_size;
+    let filler = "The coastal observatory logged steady winds and clear visibility over the harbor overnight. ";
+    let n_filler = 52usize; // ~850+ tokens of filler so total haystack is ~900-1000 tokens
+    let insert_at = ((n_filler as f32) * depth_frac).round() as usize;
+    let mut body = String::new();
+    for i in 0..n_filler {
+        if i == insert_at {
+            body.push_str("IMPORTANT LOG ENTRY: The secret vault passcode is 6194. ");
+        }
+        body.push_str(filler);
+    }
+    let prompt = format!(
+        "<|im_start|>system\nAnswer accurately from the log.<|im_end|>\n<|im_start|>user\n{body}\nWhat is the secret vault passcode?<|im_end|>\n<|im_start|>assistant\nThe secret vault passcode is "
+    );
+    let ids = tok.encode(&prompt);
+    no_grad(|| -> Result<bool> {
+        let mut cache = make_cache();
+        // Split prefill + final 16-token suffix decode so every KV engine exercises real decode attention
+        let split = ids.len().saturating_sub(16);
+        let _ = model.forward_with_smart_cache_last(&ids[..split], 1, split, &mut cache)?;
+        let mut last = Vec::new();
+        for &tid in &ids[split..] {
+            last = model
+                .forward_with_smart_cache_last(&[tid], 1, 1, &mut cache)?
+                .to_vec()?;
+        }
+        let mut gen_ids = Vec::new();
+        for _ in 0..8 {
+            let next_id = last[..vocab]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u32)
+                .unwrap_or(0);
+            gen_ids.push(next_id);
+            if next_id == tok.eos_id || next_id == tok.im_end_id {
+                break;
+            }
+            last = model
+                .forward_with_smart_cache_last(&[next_id], 1, 1, &mut cache)?
+                .to_vec()?;
+        }
+        let decoded = tok.decode(&gen_ids);
+        Ok(decoded.contains("6194"))
+    })
+}
+
+/// **Long-Context 1,024-Token BasinKV / OasisKV vs Duo+TurboQuant-GPU Shootout (`ce-lab basin-bench`)**:
+/// Compares bounded-VRAM WHT-INT4 CPU offload (`BasinKV/OasisKV`) against `PreallocFlash (FP32)`,
+/// `QuantizedInt8`, `TurboQuant-GPU (4+32)`, `Duo+TurboQuant-GPU (33%, 4+32)`, and `H2O-INT8`
+/// at `ctx = 1,024 + 48` on real TinyStories validation text + strict 3-depth ~1K-token NIAH!
+pub fn run_basin_long_ctx_bench(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    valid_path: &Path,
+    device: &Device,
+) -> Result<()> {
+    let vocab = model.config.vocab_size;
+    let text = std::fs::read_to_string(valid_path)?;
+    let all_ids = tok.encode(&text);
+    let prefill_len = 1024usize.min(all_ids.len().saturating_sub(64));
+    let eval_len = 48usize;
+    let cap = 1280usize;
+
+    // 1-pass needle-targeted DuoAttention calibration (separate code "4829")
+    let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";
+    let cal_before = "<|im_start|>system\nAnswer concisely from the log.<|im_end|>\n<|im_start|>user\nArchive note: ";
+    let cal_needle = "project beacon code is 4829. ";
+    let cal_after = format!(
+        "{}\nWhat is the project beacon code?<|im_end|>\n<|im_start|>assistant\nThe project beacon code is 4829",
+        cal_filler.repeat(10)
+    );
+    let b_len = tok.encode(cal_before).len();
+    let n_end = tok.encode(&format!("{cal_before}{cal_needle}")).len();
+    let cal_ids = tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
+    let (duo_mask, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.333))?;
+
+    println!("\n==================================================================================================================================");
+    println!(
+        "  LONG-CONTEXT ({prefill_len}+{eval_len} tok) BASINKV/OASISKV (WHT-INT4) vs TURBOQUANT-GPU SHOOTOUT ({})",
+        device.name()
+    );
+    println!("==================================================================================================================================");
+    println!(
+        "  {:<32} | {:>8} | {:>8} | {:>10} | {:>7} | {:>10} | {:>10} | {:>16}",
+        "KV Engine", "PPL", "dPPL", "VRAM", "Saved", "RAM Offld", "Page Hit%", "1K NIAH (E/M/L)"
+    );
+    println!("  {}", "-".repeat(124));
+
+    let dev = device.clone();
+    let engines: Vec<(&str, Box<dyn Fn() -> SmartKvCache>)> = vec![
+        (
+            "PreallocFlash WGSL (FP32)",
+            Box::new({
+                let d = dev.clone();
+                move || model.new_smart_cache(KvCacheKind::PreallocFlash { capacity: cap }, 1, &d)
+            }),
+        ),
+        (
+            "QuantizedInt8 WGSL (4x)",
+            Box::new({
+                let d = dev.clone();
+                move || model.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: cap }, 1, &d)
+            }),
+        ),
+        (
+            "TurboQuant-GPU WGSL (4+32)",
+            Box::new({
+                let d = dev.clone();
+                move || {
+                    model.new_smart_cache(
+                        KvCacheKind::TurboQuantGpu {
+                            capacity: cap,
+                            sink_len: 4,
+                            stream_win: 32,
+                            recent_fp_len: 32,
+                        },
+                        1,
+                        &d,
+                    )
+                }
+            }),
+        ),
+        (
+            "Duo+TurboQuant-GPU (33%,4+32)",
+            Box::new({
+                let d = dev.clone();
+                let m = duo_mask.clone();
+                move || model.new_duo_turboquant_gpu_cache(cap, 4, 32, 32, &m, &d)
+            }),
+        ),
+        (
+            "BasinKV WHT-INT4 (256-tok VRAM)",
+            Box::new({
+                let d = dev.clone();
+                move || {
+                    model.new_smart_cache(
+                        KvCacheKind::BasinQuest {
+                            vram_budget: 256,
+                            block_size: 16,
+                        },
+                        1,
+                        &d,
+                    )
+                }
+            }),
+        ),
+        (
+            "H2O-INT8 Evict (256-tok cap)",
+            Box::new({
+                let d = dev.clone();
+                move || {
+                    model.new_smart_cache(
+                        KvCacheKind::H2oInt8 {
+                            sink_len: 4,
+                            heavy_len: 124,
+                            recent_len: 128,
+                        },
+                        1,
+                        &d,
+                    )
+                }
+            }),
+        ),
+    ];
+
+    let mut base_ppl = 0.0f64;
+    let mut base_vram = 1.0f64;
+
+    for (idx, (name, make_cache)) in engines.iter().enumerate() {
+        let (ppl, vram_kb, ram_kb, hit_pct_str) = no_grad(|| -> Result<(f64, f64, f64, String)> {
+            let mut cache = make_cache();
+            let mut last = model
+                .forward_with_smart_cache_last(&all_ids[..prefill_len], 1, prefill_len, &mut cache)?
+                .to_vec()?;
+            let mut nll = 0.0f64;
+            for step in 0..eval_len {
+                let target = all_ids[prefill_len + step] as usize;
+                let row = &last[..vocab];
+                let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_e: f64 = row.iter().map(|&v| ((v - max_l) as f64).exp()).sum();
+                let log_p = (row[target] - max_l) as f64 - sum_e.ln();
+                nll -= log_p;
+                if step + 1 < eval_len {
+                    last = model
+                        .forward_with_smart_cache_last(&[target as u32], 1, 1, &mut cache)?
+                        .to_vec()?;
+                }
+            }
+            let (hits, fetches) = cache.basin_page_cache_stats();
+            let hit_s = if hits + fetches > 0 {
+                format!("{:.1}%", 100.0 * hits as f64 / (hits + fetches) as f64)
+            } else {
+                "-".to_string()
+            };
+            Ok((
+                (nll / eval_len as f64).exp(),
+                cache.active_vram_bytes() as f64 / 1024.0,
+                cache.host_ram_bytes() as f64 / 1024.0,
+                hit_s,
+            ))
+        })?;
+        if idx == 0 {
+            base_ppl = ppl;
+            base_vram = vram_kb.max(1.0);
+        }
+        let n_e = eval_needle_long_ctx(model, tok, || make_cache(), 0.10)?;
+        let n_m = eval_needle_long_ctx(model, tok, || make_cache(), 0.50)?;
+        let n_l = eval_needle_long_ctx(model, tok, || make_cache(), 0.85)?;
+        let hits = [n_e, n_m, n_l].iter().filter(|&&b| b).count();
+        let niah_s = format!(
+            "{}/3 ({}/{}/{})",
+            hits,
+            if n_e { "Y" } else { "N" },
+            if n_m { "Y" } else { "N" },
+            if n_l { "Y" } else { "N" },
+        );
+        let ram_s = if ram_kb > 0.1 {
+            format!("{:>7.1} KB", ram_kb)
+        } else {
+            "         -".to_string()
+        };
+        println!(
+            "  {:<32} | {:>8.3} | {:>+8.3} | {:>7.1} KB | {:>6.2}x | {:>10} | {:>10} | {:>16}",
+            name,
+            ppl,
+            ppl - base_ppl,
+            vram_kb,
+            base_vram / vram_kb.max(0.1),
+            ram_s,
+            hit_pct_str,
+            niah_s
+        );
+    }
+    println!("==================================================================================================================================\n");
+    Ok(())
+}
+
 pub fn run_kv_sota_suite(
     varmap: &VarMap,
     model: &TransformerLM,

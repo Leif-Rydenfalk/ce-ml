@@ -1539,4 +1539,29 @@ impl SmartKvCache {
     pub fn reserved_vram_bytes(&self) -> usize {
         self.layers.iter().map(|l| l.reserved_vram_bytes()).sum()
     }
+
+    /// Host CPU RAM bytes used by offloaded cold pages (e.g. BasinKV WHT-INT4 blocks).
+    pub fn host_ram_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|l| match l {
+                SmartLayerKvCache::BasinQuest(b) => b.host_ram_bytes(),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    /// Aggregate `(vram_hot_page_hits, pcie_cold_page_fetches)` for BasinKV / OasisKV caches.
+    pub fn basin_page_cache_stats(&self) -> (usize, usize) {
+        let mut hits = 0usize;
+        let mut fetches = 0usize;
+        for l in &self.layers {
+            if let SmartLayerKvCache::BasinQuest(b) = l {
+                let (h, f) = b.page_cache_stats();
+                hits += h;
+                fetches += f;
+            }
+        }
+        (hits, fetches)
+    }
 }

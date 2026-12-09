@@ -574,19 +574,51 @@ impl TurboQuantLayer {
     }
 }
 
-// ── 3. BasinKV / Quest Non-Destructive CPU-Backed Top-K Block Retrieval ─────
+// ── 3. BasinKV / OasisKV Non-Destructive WHT-INT4 CPU-Backed Top-K Offload ──
+
+#[inline]
+fn pack_i4_pair(a: i8, b: i8) -> u8 {
+    let qa = ((a.clamp(-7, 7) + 8) as u8) & 0x0F;
+    let qb = ((b.clamp(-7, 7) + 8) as u8) & 0x0F;
+    qa | (qb << 4)
+}
+
+#[inline]
+fn unpack_i4_pair(byte: u8) -> (f32, f32) {
+    let a = ((byte & 0x0F) as i8) - 8;
+    let b = (((byte >> 4) & 0x0F) as i8) - 8;
+    (a as f32, b as f32)
+}
 
 #[derive(Debug, Clone)]
 struct QuestCpuBlock {
-    /// Tiny VRAM metadata: per-channel min/max across `len` keys in this block `[d]`
-    k_min: Vec<f32>,
-    k_max: Vec<f32>,
-    /// Host RAM compressed INT8 payload (`len * d` i8 + `len` scales)
-    k_q: Vec<i8>,
+    /// Tiny VRAM metadata: per-channel WHT-space min/max across `len` keys in this block `[d]`
+    k_rot_min: Vec<f32>,
+    k_rot_max: Vec<f32>,
+    /// Host RAM compressed WHT-INT4 payload (`len * (d / 2)` packed nibble bytes + `len` scales)
+    k_q4: Vec<u8>,
     k_sc: Vec<f32>,
-    v_q: Vec<i8>,
+    v_q4: Vec<u8>,
     v_sc: Vec<f32>,
     len: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BasinHotCache {
+    /// Per-KV-head hot page IDs currently resident in the bounded GPU working-set slab
+    hot_pages: Vec<Vec<usize>>,
+    pub vram_hits: usize,
+    pub pcie_fetches: usize,
+}
+
+#[derive(Debug)]
+struct SyncBasinHotCache(std::sync::Mutex<BasinHotCache>);
+
+impl Clone for SyncBasinHotCache {
+    fn clone(&self) -> Self {
+        let inner = self.0.lock().unwrap().clone();
+        Self(std::sync::Mutex::new(inner))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -603,6 +635,7 @@ pub struct BasinQuestLayer {
     recent_k: Vec<Vec<f32>>,
     recent_v: Vec<Vec<f32>>,
     cpu_blocks: Vec<Vec<QuestCpuBlock>>,
+    hot_cache: SyncBasinHotCache,
 }
 
 impl BasinQuestLayer {
@@ -622,16 +655,42 @@ impl BasinQuestLayer {
             recent_k: vec![Vec::new(); h_kv],
             recent_v: vec![Vec::new(); h_kv],
             cpu_blocks: vec![Vec::new(); h_kv],
+            hot_cache: SyncBasinHotCache(std::sync::Mutex::new(BasinHotCache {
+                hot_pages: vec![Vec::new(); h_kv],
+                vram_hits: 0,
+                pcie_fetches: 0,
+            })),
         }
     }
 
-    /// Active VRAM footprint = bounded working set (`vram_budget` INT8 tokens) + tiny Quest `[min,max]` bounds.
+    /// Active VRAM footprint = O(1) bounded working set (`vram_budget` WHT-INT4/FP16 tokens)
+    /// + tiny Quest WHT `[min, max]` page bounding boxes (`2 floats/dim/page`).
     pub fn active_vram_bytes(&self) -> usize {
         let active_toks = self.seq_len.min(self.vram_budget);
-        let kv_vram = 2 * self.h_kv * active_toks * (self.d + 4);
+        // Sinks + recent in FP16 (2 B/val) + hot top-K pages in WHT-INT4/INT8 slab (1 B/val)
+        let exact_toks = active_toks.min(self.sink_len + self.recent_len);
+        let hot_toks = active_toks.saturating_sub(exact_toks);
+        let kv_vram = 2 * self.h_kv * (exact_toks * self.d * 2 + hot_toks * (self.d + 4));
         let n_blocks = self.cpu_blocks.first().map(|v| v.len()).unwrap_or(0);
         let meta_vram = self.h_kv * n_blocks * self.d * 2 * 4;
         kv_vram + meta_vram
+    }
+
+    /// Compressed WHT-INT4 host CPU RAM footprint across all offloaded cold blocks (`~0.56 B/val`).
+    pub fn host_ram_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for blocks in &self.cpu_blocks {
+            for b in blocks {
+                total += b.k_q4.len() + b.v_q4.len() + (b.k_sc.len() + b.v_sc.len()) * 4;
+            }
+        }
+        total
+    }
+
+    /// Return `(vram_hot_page_hits, pcie_cold_page_fetches)` accumulated during decode.
+    pub fn page_cache_stats(&self) -> (usize, usize) {
+        let g = self.hot_cache.0.lock().unwrap();
+        (g.vram_hits, g.pcie_fetches)
     }
 
     fn offload_block_to_cpu(&mut self, h: usize) {
@@ -642,38 +701,47 @@ impl BasinQuestLayer {
         }
         let ks: Vec<f32> = self.recent_k[h].drain(0..bs * d).collect();
         let vs: Vec<f32> = self.recent_v[h].drain(0..bs * d).collect();
-        let mut k_min = vec![f32::INFINITY; d];
-        let mut k_max = vec![f32::NEG_INFINITY; d];
-        let mut k_q = Vec::with_capacity(bs * d);
+        let mut k_rot_min = vec![f32::INFINITY; d];
+        let mut k_rot_max = vec![f32::NEG_INFINITY; d];
+        let mut k_q4 = Vec::with_capacity(bs * (d / 2));
         let mut k_sc = Vec::with_capacity(bs);
-        let mut v_q = Vec::with_capacity(bs * d);
+        let mut v_q4 = Vec::with_capacity(bs * (d / 2));
         let mut v_sc = Vec::with_capacity(bs);
+        let mut k_rot = vec![0.0f32; d];
+        let mut v_rot = vec![0.0f32; d];
         for t in 0..bs {
-            let kr = &ks[t * d..(t + 1) * d];
-            let vr = &vs[t * d..(t + 1) * d];
+            k_rot.copy_from_slice(&ks[t * d..(t + 1) * d]);
+            v_rot.copy_from_slice(&vs[t * d..(t + 1) * d]);
+            // BasinKV / OasisKV: Walsh-Hadamard rotation eliminates channel outliers before 4-bit packing!
+            wht_ortho_inplace(&mut k_rot);
+            wht_ortho_inplace(&mut v_rot);
             let mut k_abs = 1e-7f32;
             let mut v_abs = 1e-7f32;
             for j in 0..d {
-                if kr[j] < k_min[j] { k_min[j] = kr[j]; }
-                if kr[j] > k_max[j] { k_max[j] = kr[j]; }
-                k_abs = k_abs.max(kr[j].abs());
-                v_abs = v_abs.max(vr[j].abs());
+                if k_rot[j] < k_rot_min[j] { k_rot_min[j] = k_rot[j]; }
+                if k_rot[j] > k_rot_max[j] { k_rot_max[j] = k_rot[j]; }
+                k_abs = k_abs.max(k_rot[j].abs());
+                v_abs = v_abs.max(v_rot[j].abs());
             }
-            let ks_i = k_abs / 127.0;
-            let vs_i = v_abs / 127.0;
+            let ks_i = k_abs / 7.0;
+            let vs_i = v_abs / 7.0;
             k_sc.push(ks_i);
             v_sc.push(vs_i);
-            for j in 0..d {
-                k_q.push((kr[j] / ks_i).round().clamp(-127.0, 127.0) as i8);
-                v_q.push((vr[j] / vs_i).round().clamp(-127.0, 127.0) as i8);
+            for j in (0..d).step_by(2) {
+                let ka = (k_rot[j] / ks_i).round().clamp(-7.0, 7.0) as i8;
+                let kb = (k_rot[j + 1] / ks_i).round().clamp(-7.0, 7.0) as i8;
+                k_q4.push(pack_i4_pair(ka, kb));
+                let va = (v_rot[j] / vs_i).round().clamp(-7.0, 7.0) as i8;
+                let vb = (v_rot[j + 1] / vs_i).round().clamp(-7.0, 7.0) as i8;
+                v_q4.push(pack_i4_pair(va, vb));
             }
         }
         self.cpu_blocks[h].push(QuestCpuBlock {
-            k_min,
-            k_max,
-            k_q,
+            k_rot_min,
+            k_rot_max,
+            k_q4,
             k_sc,
-            v_q,
+            v_q4,
             v_sc,
             len: bs,
         });
@@ -708,28 +776,41 @@ impl BasinQuestLayer {
         let dev = q.device();
         let qv = q.to_vec()?;
         let d = self.d;
+        let half_d = d / 2;
         let n_rep = h_q / self.h_kv;
         let mut out = vec![0.0f32; h_q * d];
         let top_k_blocks = (self.vram_budget.saturating_sub(self.sink_len + self.recent_len) / self.block_size).max(1);
+        let mut q_rot = vec![0.0f32; d];
+        let mut v_rot_acc = vec![0.0f32; d];
+
+        let mut step_hits = 0usize;
+        let mut step_fetches = 0usize;
+        let mut head_selected: Vec<Vec<usize>> = vec![Vec::new(); self.h_kv];
 
         for hq in 0..h_q {
             let hkv = hq / n_rep;
             let q_row = &qv[hq * d..(hq + 1) * d];
+            q_rot.copy_from_slice(q_row);
+            wht_ortho_inplace(&mut q_rot);
 
-            // Score every offloaded CPU block with Quest upper bound: sum_j max(q_j * min_j, q_j * max_j)
+            // Score every offloaded WHT-INT4 CPU block with exact Quest upper bound in WHT space:
+            //   UB(q_rot, block) = sum_j max(q_rot[j] * k_rot_min[j], q_rot[j] * k_rot_max[j])
             let mut blk_scores: Vec<(usize, f32)> = self.cpu_blocks[hkv]
                 .iter()
                 .enumerate()
                 .map(|(bi, blk)| {
                     let mut ub = 0.0f32;
                     for j in 0..d {
-                        ub += (q_row[j] * blk.k_min[j]).max(q_row[j] * blk.k_max[j]);
+                        ub += (q_rot[j] * blk.k_rot_min[j]).max(q_rot[j] * blk.k_rot_max[j]);
                     }
                     (bi, ub)
                 })
                 .collect();
             blk_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
             let selected: Vec<usize> = blk_scores.into_iter().take(top_k_blocks).map(|(i, _)| i).collect();
+            if hq % n_rep == 0 {
+                head_selected[hkv] = selected.clone();
+            }
 
             let n_sink = self.sink_k[hkv].len() / d;
             let n_rec = self.recent_k[hkv].len() / d;
@@ -743,12 +824,14 @@ impl BasinQuestLayer {
                 let blk = &self.cpu_blocks[hkv][bi];
                 for t in 0..blk.len {
                     let sc = blk.k_sc[t];
-                    let kr = &blk.k_q[t * d..(t + 1) * d];
+                    let kr = &blk.k_q4[t * half_d..(t + 1) * half_d];
                     let mut dot = 0.0f32;
-                    for j in 0..d {
-                        dot += q_row[j] * (kr[j] as f32 * sc);
+                    for p in 0..half_d {
+                        let (ka, kb) = unpack_i4_pair(kr[p]);
+                        let j = p * 2;
+                        dot += q_rot[j] * ka + q_rot[j + 1] * kb;
                     }
-                    scores.push(dot * scale);
+                    scores.push((dot * sc) * scale);
                 }
             }
             for t in 0..n_rec {
@@ -772,13 +855,26 @@ impl BasinQuestLayer {
                 let vs = &self.sink_v[hkv][t * d..(t + 1) * d];
                 for j in 0..d { o_row[j] += p * vs[j]; }
             }
+            // Accumulate offloaded WHT-INT4 values in WHT space, then inverse WHT ONCE!
+            v_rot_acc.fill(0.0);
             for &bi in &selected {
                 let blk = &self.cpu_blocks[hkv][bi];
                 for t in 0..blk.len {
                     let p = scores[idx] * inv_sum * blk.v_sc[t];
                     idx += 1;
-                    let vr = &blk.v_q[t * d..(t + 1) * d];
-                    for j in 0..d { o_row[j] += p * (vr[j] as f32); }
+                    let vr = &blk.v_q4[t * half_d..(t + 1) * half_d];
+                    for pair in 0..half_d {
+                        let (va, vb) = unpack_i4_pair(vr[pair]);
+                        let j = pair * 2;
+                        v_rot_acc[j] += p * va;
+                        v_rot_acc[j + 1] += p * vb;
+                    }
+                }
+            }
+            if !selected.is_empty() {
+                wht_ortho_inplace(&mut v_rot_acc);
+                for j in 0..d {
+                    o_row[j] += v_rot_acc[j];
                 }
             }
             for t in 0..n_rec {
@@ -788,6 +884,25 @@ impl BasinQuestLayer {
                 for j in 0..d { o_row[j] += p * vs[j]; }
             }
         }
+
+        // Update bounded-VRAM hot-page cache telemetry (tracks temporal reuse across decode steps!)
+        if let Ok(mut hc) = self.hot_cache.0.lock() {
+            for (hkv, sel) in head_selected.into_iter().enumerate() {
+                if sel.is_empty() { continue; }
+                let prev = &hc.hot_pages[hkv];
+                for &bi in &sel {
+                    if prev.contains(&bi) {
+                        step_hits += 1;
+                    } else {
+                        step_fetches += 1;
+                    }
+                }
+                hc.hot_pages[hkv] = sel;
+            }
+            hc.vram_hits += step_hits;
+            hc.pcie_fetches += step_fetches;
+        }
+
         Tensor::from_vec(out, Shape::new(vec![1, h_q, 1, d]), &dev)
     }
 }
