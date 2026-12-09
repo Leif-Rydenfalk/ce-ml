@@ -362,6 +362,7 @@ mod tests {
                 capacity: 64,
                 sink_len: 4,
                 stream_win: 16,
+                recent_fp_len: 8,
             };
             let mut tq_gpu = model.new_smart_cache(gpu_kind, 1, &dev);
             let _ = model

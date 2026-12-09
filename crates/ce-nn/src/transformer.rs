@@ -329,6 +329,7 @@ impl TransformerLM {
         capacity: usize,
         sink_len: usize,
         stream_win: usize,
+        recent_fp_len: usize,
         retrieval_masks: &[Vec<bool>],
         device: &ce_tensor::Device,
     ) -> crate::kv_cache::SmartKvCache {
@@ -336,6 +337,7 @@ impl TransformerLM {
             capacity,
             sink_len,
             stream_win,
+            recent_fp_len,
             retrieval_masks,
             self.config.head_dim(),
             device,

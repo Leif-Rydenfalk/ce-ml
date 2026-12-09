@@ -61,6 +61,7 @@ pub enum KvCacheKind {
         capacity: usize,
         sink_len: usize,
         stream_win: usize,
+        recent_fp_len: usize,
     },
 }
 
@@ -229,6 +230,7 @@ pub enum SmartLayerKvCache {
         seq_len: usize,
         sink_len: usize,
         stream_win: usize,
+        recent_fp_len: usize,
         retrieval_mask_bits: u32,
     },
 }
@@ -370,17 +372,18 @@ impl SmartLayerKvCache {
                 capacity,
                 sink_len,
                 stream_win,
+                recent_fp_len,
             } => {
                 let d8 = head_dim / 8;
                 let v_words = (head_dim + 9) / 10;
                 let slots = batch * h_kv * capacity;
-                let sink_elems = batch * h_kv * sink_len.max(1) * head_dim;
+                let exact_elems = batch * h_kv * (sink_len + recent_fp_len).max(1) * head_dim;
                 Self::TurboQuantGpu {
                     k_packed: DeviceU32Buf::zeros(slots * d8, device),
                     v_packed: DeviceU32Buf::zeros(slots * v_words, device),
                     meta: DeviceF32Buf::zeros(slots * 3, device),
-                    sink_k: DeviceF32Buf::zeros(sink_elems, device),
-                    sink_v: DeviceF32Buf::zeros(sink_elems, device),
+                    sink_k: DeviceF32Buf::zeros(exact_elems, device),
+                    sink_v: DeviceF32Buf::zeros(exact_elems, device),
                     b: batch,
                     h_kv,
                     d: head_dim,
@@ -388,6 +391,7 @@ impl SmartLayerKvCache {
                     seq_len: 0,
                     sink_len,
                     stream_win,
+                    recent_fp_len,
                     retrieval_mask_bits: u32::MAX, // all heads retrieval by default
                 }
             }
@@ -492,6 +496,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 sink_len,
                 stream_win,
+                recent_fp_len,
                 retrieval_mask_bits,
                 ..
             } => {
@@ -499,15 +504,21 @@ impl SmartLayerKvCache {
                 let v_words = (d + 9) / 10;
                 let bytes_per_slot = (d8 + v_words + 3) * 4;
                 let stream_cap = sink_len + stream_win;
+                let exact_cap = sink_len + recent_fp_len;
                 let mut total_quant_slots = 0usize;
+                let mut total_exact_slots = 0usize;
                 for h in 0..*h_kv {
                     let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
                     let valid = if is_ret { *seq_len } else { (*seq_len).min(stream_cap) };
-                    total_quant_slots += valid.saturating_sub(*sink_len);
+                    let exact_h = if is_ret || *stream_win <= *recent_fp_len {
+                        valid.min(exact_cap)
+                    } else {
+                        valid.min(*sink_len)
+                    };
+                    total_exact_slots += exact_h;
+                    total_quant_slots += valid.saturating_sub(exact_h);
                 }
-                let active_sinks = (*seq_len).min(*sink_len);
-                let sink_bytes = 2 * b * h_kv * active_sinks * d * 4;
-                b * total_quant_slots * bytes_per_slot + sink_bytes
+                b * total_quant_slots * bytes_per_slot + 2 * b * total_exact_slots * d * 4
             }
         }
     }
@@ -828,6 +839,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 sink_len,
                 stream_win,
+                recent_fp_len,
                 retrieval_mask_bits,
             } => {
                 if *seq_len + t_new > *capacity && *retrieval_mask_bits != 0 {
@@ -852,6 +864,7 @@ impl SmartLayerKvCache {
                     *seq_len,
                     *sink_len,
                     *stream_win,
+                    *recent_fp_len,
                     *retrieval_mask_bits,
                 )?;
                 *seq_len += t_new;
@@ -969,6 +982,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 sink_len,
                 stream_win,
+                recent_fp_len,
                 retrieval_mask_bits,
             } => kv_ops::flash_decode_attn_turboquant(
                 q,
@@ -985,6 +999,7 @@ impl SmartLayerKvCache {
                 *seq_len,
                 *sink_len,
                 *stream_win,
+                *recent_fp_len,
                 *retrieval_mask_bits,
                 scale,
             ),
@@ -1053,6 +1068,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 sink_len,
                 stream_win,
+                recent_fp_len,
                 retrieval_mask_bits,
             } => Ok(Self::TurboQuantGpu {
                 k_packed: k_packed.clone_device(device)?,
@@ -1067,6 +1083,7 @@ impl SmartLayerKvCache {
                 seq_len: *seq_len,
                 sink_len: *sink_len,
                 stream_win: *stream_win,
+                recent_fp_len: *recent_fp_len,
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
             _ => Err(TensorError::InvalidArg(
@@ -1129,6 +1146,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 sink_len,
                 stream_win,
+                recent_fp_len,
                 retrieval_mask_bits,
             } => Ok(SwappedLayerKv::TurboQuantGpu {
                 k_packed: k_packed.to_host_vec(device)?,
@@ -1143,6 +1161,7 @@ impl SmartLayerKvCache {
                 seq_len: *seq_len,
                 sink_len: *sink_len,
                 stream_win: *stream_win,
+                recent_fp_len: *recent_fp_len,
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
             _ => Err(TensorError::InvalidArg(
@@ -1205,6 +1224,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 sink_len,
                 stream_win,
+                recent_fp_len,
                 retrieval_mask_bits,
             } => Ok(Self::TurboQuantGpu {
                 k_packed: DeviceU32Buf::from_slice(k_packed, device),
@@ -1219,6 +1239,7 @@ impl SmartLayerKvCache {
                 seq_len: *seq_len,
                 sink_len: *sink_len,
                 stream_win: *stream_win,
+                recent_fp_len: *recent_fp_len,
                 retrieval_mask_bits: *retrieval_mask_bits,
             }),
         }
@@ -1261,6 +1282,7 @@ pub enum SwappedLayerKv {
         seq_len: usize,
         sink_len: usize,
         stream_win: usize,
+        recent_fp_len: usize,
         retrieval_mask_bits: u32,
     },
 }
@@ -1394,6 +1416,7 @@ impl SmartKvCache {
         capacity: usize,
         sink_len: usize,
         stream_win: usize,
+        recent_fp_len: usize,
         retrieval_masks: &[Vec<bool>],
         head_dim: usize,
         device: &Device,
@@ -1402,7 +1425,7 @@ impl SmartKvCache {
         let d8 = head_dim / 8;
         let v_words = (head_dim + 9) / 10;
         let slots = h_kv * capacity;
-        let sink_elems = h_kv * sink_len.max(1) * head_dim;
+        let exact_elems = h_kv * (sink_len + recent_fp_len).max(1) * head_dim;
         let layers = retrieval_masks
             .iter()
             .map(|mask| {
@@ -1416,8 +1439,8 @@ impl SmartKvCache {
                     k_packed: DeviceU32Buf::zeros(slots * d8, device),
                     v_packed: DeviceU32Buf::zeros(slots * v_words, device),
                     meta: DeviceF32Buf::zeros(slots * 3, device),
-                    sink_k: DeviceF32Buf::zeros(sink_elems, device),
-                    sink_v: DeviceF32Buf::zeros(sink_elems, device),
+                    sink_k: DeviceF32Buf::zeros(exact_elems, device),
+                    sink_v: DeviceF32Buf::zeros(exact_elems, device),
                     b: 1,
                     h_kv,
                     d: head_dim,
@@ -1425,6 +1448,7 @@ impl SmartKvCache {
                     seq_len: 0,
                     sink_len,
                     stream_win,
+                    recent_fp_len,
                     retrieval_mask_bits: bits,
                 }
             })
@@ -1434,6 +1458,7 @@ impl SmartKvCache {
                 capacity,
                 sink_len,
                 stream_win,
+                recent_fp_len,
             },
             layers,
         }

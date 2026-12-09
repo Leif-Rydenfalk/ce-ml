@@ -1261,7 +1261,7 @@ struct Params {
     retrieval_mask_bits: u32,
     d8: u32,
     v_words: u32,
-    _pad: u32,
+    recent_fp_len: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src_k: array<f32>;
@@ -1365,13 +1365,30 @@ fn main(
     }
 
     var local_sq: f32 = 0.0;
-    let sink_off = ((bi * p.h_kv + hi) * max(p.sink_len, 1u) + min(slot, max(p.sink_len, 1u) - 1u)) * p.d;
+    let exact_cap = max(p.sink_len + p.recent_fp_len, 1u);
+    let exact_head_base = (bi * p.h_kv + hi) * exact_cap;
+    let is_exact_sink = slot < p.sink_len;
+    let is_exact_recent = (!is_exact_sink) && (p.recent_fp_len > 0u) && (
+        (is_retrieval && (logical_pos + p.recent_fp_len >= end_pos)) ||
+        (!is_retrieval && (p.stream_win <= p.recent_fp_len))
+    );
+    var exact_slot: u32 = 0u;
+    if (is_exact_sink) {
+        exact_slot = slot;
+    } else if (is_exact_recent) {
+        if (is_retrieval) {
+            exact_slot = p.sink_len + ((logical_pos - p.sink_len) % max(p.recent_fp_len, 1u));
+        } else {
+            exact_slot = slot;
+        }
+    }
+    let exact_off = (exact_head_base + exact_slot) * p.d;
     j = tid;
     while (j < p.d) {
         let v = sh_a[j] * inv_sqrt_d;
         sh_a[j] = v;
-        if (slot < p.sink_len) {
-            sink_k[sink_off + j] = v;
+        if (is_exact_sink || is_exact_recent) {
+            sink_k[exact_off + j] = v;
         }
         local_sq = local_sq + v * v;
         j = j + 64u;
@@ -1475,8 +1492,8 @@ fn main(
     while (j < p.d) {
         let v = sh_a[j] * inv_sqrt_d;
         sh_a[j] = v;
-        if (slot < p.sink_len) {
-            sink_v[sink_off + j] = v;
+        if (is_exact_sink || is_exact_recent) {
+            sink_v[exact_off + j] = v;
         }
         v_sq = v_sq + v * v;
         j = j + 64u;
@@ -1539,7 +1556,11 @@ struct Params {
     retrieval_mask_bits: u32,
     d8: u32,
     v_words: u32,
+    recent_fp_len: u32,
     scale: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 @group(0) @binding(0) var<storage, read> q_buf: array<f32>;
@@ -1665,10 +1686,20 @@ fn main(
         let tile_len = min(64u, valid_len - t_start);
 
         var score: f32 = -3.4028234e38;
-        let sink_base = (bi * p.h_kv + hkv) * max(p.sink_len, 1u);
+        let exact_cap = max(p.sink_len + p.recent_fp_len, 1u);
+        let exact_base = (bi * p.h_kv + hkv) * exact_cap;
         if (t < valid_len) {
-            if (t < p.sink_len) {
-                let s_off = (sink_base + t) * p.d;
+            let t_sink = t < p.sink_len;
+            let t_recent = (!t_sink) && (p.recent_fp_len > 0u) && (
+                (is_retrieval && (t + p.recent_fp_len >= p.seq_len)) ||
+                (!is_retrieval && (p.stream_win <= p.recent_fp_len))
+            );
+            if (t_sink || t_recent) {
+                var e_slot: u32 = t;
+                if (t_recent && is_retrieval) {
+                    e_slot = p.sink_len + ((t - p.sink_len) % max(p.recent_fp_len, 1u));
+                }
+                let s_off = (exact_base + e_slot) * p.d;
                 var dot_exact: f32 = 0.0;
                 for (var dim: u32 = 0u; dim < p.d; dim = dim + 1u) {
                     dot_exact = dot_exact + sh_q_rot[dim] * sink_k[s_off + dim];
@@ -1744,8 +1775,17 @@ fn main(
             let bit_sh = (di % 10u) * 3u;
             for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
                 let tk = t_start + k;
-                if (tk < p.sink_len) {
-                    acc = acc + sh_scores[k] * sink_v[(sink_base + tk) * p.d + di];
+                let tk_sink = tk < p.sink_len;
+                let tk_recent = (!tk_sink) && (p.recent_fp_len > 0u) && (
+                    (is_retrieval && (tk + p.recent_fp_len >= p.seq_len)) ||
+                    (!is_retrieval && (p.stream_win <= p.recent_fp_len))
+                );
+                if (tk_sink || tk_recent) {
+                    var e_slot: u32 = tk;
+                    if (tk_recent && is_retrieval) {
+                        e_slot = p.sink_len + ((tk - p.sink_len) % max(p.recent_fp_len, 1u));
+                    }
+                    acc = acc + sh_scores[k] * sink_v[(exact_base + e_slot) * p.d + di];
                 } else {
                     let slot_idx = slot_base + tk;
                     let v_sigma = tq_meta[slot_idx * 3u + 2u];

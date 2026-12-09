@@ -405,13 +405,14 @@ pub fn run_turbo_gpu_bench(
             Box::new(|| model.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: 512 }, 1, device)),
         ),
         (
-            "TurboQuant-GPU WGSL (3b+QJL)",
+            "TurboQuant-GPU WGSL (4+32)",
             Box::new(|| {
                 model.new_smart_cache(
                     KvCacheKind::TurboQuantGpu {
                         capacity: 512,
                         sink_len: 4,
-                        stream_win: 60,
+                        stream_win: 32,
+                        recent_fp_len: 32,
                     },
                     1,
                     device,
@@ -419,12 +420,12 @@ pub fn run_turbo_gpu_bench(
             }),
         ),
         (
-            "Duo+TurboQuant-GPU (33%,4+60)",
-            Box::new(|| model.new_duo_turboquant_gpu_cache(512, 4, 60, &mask_33, device)),
+            "Duo+TurboQuant-GPU (33%,4+32)",
+            Box::new(|| model.new_duo_turboquant_gpu_cache(512, 4, 32, 32, &mask_33, device)),
         ),
         (
-            "Duo+TurboQuant-GPU (50%,4+60)",
-            Box::new(|| model.new_duo_turboquant_gpu_cache(512, 4, 60, &mask_50, device)),
+            "Duo+TurboQuant-GPU (50%,4+32)",
+            Box::new(|| model.new_duo_turboquant_gpu_cache(512, 4, 32, 32, &mask_50, device)),
         ),
     ];
 

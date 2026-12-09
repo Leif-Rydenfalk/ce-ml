@@ -1182,7 +1182,7 @@ struct KvTurboQuantWriteParams {
     retrieval_mask_bits: u32,
     d8: u32,
     v_words: u32,
-    _pad: u32,
+    recent_fp_len: u32,
 }
 
 #[repr(C)]
@@ -1199,7 +1199,11 @@ struct FlashDecodeTurboQuantParams {
     retrieval_mask_bits: u32,
     d8: u32,
     v_words: u32,
+    recent_fp_len: u32,
     scale: f32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 /// Fused GPU/CPU TurboQuant (WHT + 3-bit Lloyd-Max + 1-bit QJL) + DuoAttention KV cache write.
@@ -1220,6 +1224,7 @@ pub fn kv_turboquant_write(
     start_pos: usize,
     sink_len: usize,
     stream_win: usize,
+    recent_fp_len: usize,
     retrieval_mask_bits: u32,
 ) -> Result<()> {
     if !d.is_power_of_two() || d < 8 || d > 256 {
@@ -1253,7 +1258,7 @@ pub fn kv_turboquant_write(
         ) => {
             let end_pos = start_pos + t_new;
             let stream_cap = sink_len + stream_win;
-            let sink_cap = sink_len.max(1);
+            let exact_cap = (sink_len + recent_fp_len).max(1);
             let mut buf_a = vec![0.0f32; d];
             let mut buf_b = vec![0.0f32; d];
             let mut idx_a = vec![0u32; d];
@@ -1280,11 +1285,28 @@ pub fn kv_turboquant_write(
                         let row = (bi * h_kv + hi) * t_new + ti;
                         let off = row * d;
 
+                        let is_exact_sink = slot < sink_len;
+                        let is_exact_recent = !is_exact_sink
+                            && recent_fp_len > 0
+                            && ((is_ret && logical_pos + recent_fp_len >= end_pos)
+                                || (!is_ret && stream_win <= recent_fp_len));
+                        let exact_slot = if is_exact_sink {
+                            slot
+                        } else if is_exact_recent {
+                            if is_ret {
+                                sink_len + ((logical_pos - sink_len) % recent_fp_len.max(1))
+                            } else {
+                                slot
+                            }
+                        } else {
+                            0
+                        };
+                        let exact_off = ((bi * h_kv + hi) * exact_cap + exact_slot) * d;
+
                         buf_a.copy_from_slice(&kv[off..off + d]);
                         turbo_wht_inplace(&mut buf_a);
-                        if slot < sink_len {
-                            let s_off = ((bi * h_kv + hi) * sink_cap + slot) * d;
-                            sk[s_off..s_off + d].copy_from_slice(&buf_a);
+                        if is_exact_sink || is_exact_recent {
+                            sk[exact_off..exact_off + d].copy_from_slice(&buf_a);
                         }
                         let k_sq: f32 = buf_a.iter().map(|x| x * x).sum();
                         let k_sigma = (k_sq / d as f32).sqrt().max(1e-7);
@@ -1313,9 +1335,8 @@ pub fn kv_turboquant_write(
 
                         buf_a.copy_from_slice(&vv[off..off + d]);
                         turbo_wht_inplace(&mut buf_a);
-                        if slot < sink_len {
-                            let s_off = ((bi * h_kv + hi) * sink_cap + slot) * d;
-                            sv[s_off..s_off + d].copy_from_slice(&buf_a);
+                        if is_exact_sink || is_exact_recent {
+                            sv[exact_off..exact_off + d].copy_from_slice(&buf_a);
                         }
                         let v_sq: f32 = buf_a.iter().map(|x| x * x).sum();
                         let v_sigma = (v_sq / d as f32).sqrt().max(1e-7);
@@ -1365,7 +1386,7 @@ pub fn kv_turboquant_write(
                 retrieval_mask_bits,
                 d8: d8 as u32,
                 v_words: v_words as u32,
-                _pad: 0,
+                recent_fp_len: recent_fp_len as u32,
             };
             ctx.dispatch(
                 "kv_turboquant_write",
@@ -1400,6 +1421,7 @@ pub fn flash_decode_attn_turboquant(
     seq_len: usize,
     sink_len: usize,
     stream_win: usize,
+    recent_fp_len: usize,
     retrieval_mask_bits: u32,
     scale: f32,
 ) -> Result<Tensor> {
@@ -1428,7 +1450,7 @@ pub fn flash_decode_attn_turboquant(
             let n_rep = h_q / h_kv;
             let qjl_factor = (std::f32::consts::FRAC_PI_2).sqrt() / (d as f32);
             let stream_cap = sink_len + stream_win;
-            let sink_cap = sink_len.max(1);
+            let exact_cap = (sink_len + recent_fp_len).max(1);
             let mut out = vec![0.0f32; b * h_q * d];
             for bi in 0..b {
                 for hq in 0..h_q {
@@ -1446,12 +1468,22 @@ pub fn flash_decode_attn_turboquant(
                     turbo_wht_inplace(&mut q_qjl);
 
                     let slot_base = (bi * h_kv + hkv) * capacity;
-                    let sink_base = (bi * h_kv + hkv) * sink_cap;
+                    let exact_base = (bi * h_kv + hkv) * exact_cap;
                     let mut scores = vec![0.0f32; valid_len];
                     let mut m = f32::NEG_INFINITY;
                     for t in 0..valid_len {
-                        let s = if t < sink_len {
-                            let s_off = (sink_base + t) * d;
+                        let t_sink = t < sink_len;
+                        let t_recent = !t_sink
+                            && recent_fp_len > 0
+                            && ((is_ret && t + recent_fp_len >= seq_len)
+                                || (!is_ret && stream_win <= recent_fp_len));
+                        let s = if t_sink || t_recent {
+                            let e_slot = if t_recent && is_ret {
+                                sink_len + ((t - sink_len) % recent_fp_len.max(1))
+                            } else {
+                                t
+                            };
+                            let s_off = (exact_base + e_slot) * d;
                             let dot: f32 = q_rot
                                 .iter()
                                 .zip(sk[s_off..s_off + d].iter())
@@ -1493,8 +1525,18 @@ pub fn flash_decode_attn_turboquant(
                     let mut v_acc = vec![0.0f32; d];
                     for t in 0..valid_len {
                         let p = scores[t] * inv;
-                        if t < sink_len {
-                            let s_off = (sink_base + t) * d;
+                        let t_sink = t < sink_len;
+                        let t_recent = !t_sink
+                            && recent_fp_len > 0
+                            && ((is_ret && t + recent_fp_len >= seq_len)
+                                || (!is_ret && stream_win <= recent_fp_len));
+                        if t_sink || t_recent {
+                            let e_slot = if t_recent && is_ret {
+                                sink_len + ((t - sink_len) % recent_fp_len.max(1))
+                            } else {
+                                t
+                            };
+                            let s_off = (exact_base + e_slot) * d;
                             for di in 0..d {
                                 v_acc[di] += p * sv[s_off + di];
                             }
@@ -1540,7 +1582,11 @@ pub fn flash_decode_attn_turboquant(
                 retrieval_mask_bits,
                 d8: d8 as u32,
                 v_words: v_words as u32,
+                recent_fp_len: recent_fp_len as u32,
                 scale,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
             };
             ctx.dispatch(
                 "flash_decode_attn_turboquant",
