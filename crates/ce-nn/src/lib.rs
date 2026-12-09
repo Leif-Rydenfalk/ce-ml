@@ -429,6 +429,48 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert_eq!(pool_err, 0.0, "AgentKvPool LRU swap roundtrip must be bit-exact!");
+
+            // 6. Verify batched suffix prefill (`forward_with_smart_cache_last` on non-empty cache)
+            //    matches token-by-token suffix decode across PreallocFlash, QuantizedInt8, & TurboQuantGpu!
+            for kind in [
+                KvCacheKind::PreallocFlash { capacity: 64 },
+                KvCacheKind::QuantizedInt8 { capacity: 64 },
+                gpu_kind,
+            ] {
+                let mut ref_c = model.new_smart_cache(kind, 1, &dev);
+                let _ = model
+                    .forward_with_smart_cache_last(&prefix, 1, prefix.len(), &mut ref_c)
+                    .unwrap();
+                let mut ref_tok_last = Vec::new();
+                for &tok in &suffix {
+                    ref_tok_last = model
+                        .forward_with_smart_cache_last(&[tok], 1, 1, &mut ref_c)
+                        .unwrap()
+                        .to_vec()
+                        .unwrap();
+                }
+
+                let mut batch_c = model.new_smart_cache(kind, 1, &dev);
+                let _ = model
+                    .forward_with_smart_cache_last(&prefix, 1, prefix.len(), &mut batch_c)
+                    .unwrap();
+                let batch_last = model
+                    .forward_with_smart_cache_last(&suffix, 1, suffix.len(), &mut batch_c)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+                assert_eq!(ref_c.seq_len(), batch_c.seq_len());
+                let suffix_err = ref_tok_last
+                    .iter()
+                    .zip(batch_last.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    suffix_err < 1e-4,
+                    "{} batched suffix prefill drifted from token-by-token decode: {suffix_err}",
+                    kind.label()
+                );
+            }
         });
     }
 }

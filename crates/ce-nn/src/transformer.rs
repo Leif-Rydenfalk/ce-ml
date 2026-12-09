@@ -492,6 +492,42 @@ impl TransformerLM {
         }
     }
 
+    /// Forward pass using any `SmartKvCache` returning ONLY the final token's logits `[B, 1, V]`.
+    ///
+    /// During prefill or batched suffix ingestion (`seq_len > 1`), slicing the hidden state before
+    /// `lm_head` skips `(seq_len - 1)` full vocabulary projections (`49,152 × d_model`).
+    pub fn forward_with_smart_cache_last(
+        &self,
+        token_ids: &[u32],
+        batch: usize,
+        seq_len: usize,
+        cache: &mut crate::kv_cache::SmartKvCache,
+    ) -> Result<Tensor> {
+        let pos_offset = cache.seq_len();
+        let mut x = self
+            .tok_emb
+            .forward_ids(token_ids, Shape::new(vec![batch, seq_len]))?;
+        if let Some(pos_emb) = &self.pos_emb {
+            let positions: Vec<u32> = (0..seq_len).map(|t| (pos_offset + t) as u32).collect();
+            let pe = pos_emb.forward_ids(&positions, Shape::new(vec![1, seq_len]))?;
+            x = x.add(&pe)?;
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            x = block.forward_with_smart_cache(x, &mut cache.layers[i])?;
+        }
+        let x_last = if seq_len > 1 {
+            x.slice(1, seq_len - 1, 1)?
+        } else {
+            x
+        };
+        let h = self.final_norm.forward(x_last)?;
+        if let Some(head) = &self.lm_head {
+            head.forward(h)
+        } else {
+            self.tok_emb.project_logits(&h)
+        }
+    }
+
     /// Compute final hidden states `[B, T, d_model]` (useful when composing downstream heads).
     pub fn hidden_states(
         &self,

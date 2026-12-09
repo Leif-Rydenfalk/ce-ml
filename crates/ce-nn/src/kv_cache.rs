@@ -1006,6 +1006,34 @@ impl SmartLayerKvCache {
         }
     }
 
+    /// Batched causal suffix prefill on a NON-EMPTY smart KV cache (`t_q > 1`, `pos_offset > 0`).
+    ///
+    /// Expects `q: [B, H_q, T_q, D]`, `k: [B, H_kv, T_q, D]`, `v: [B, H_kv, T_q, D]` already
+    /// projected in a single batched GEMM and RoPE'd at `pos_offset`.
+    /// Appends each suffix position causally and executes the cache's fused Flash-Decode kernel
+    /// on GPU without CPU readback, preserving bit-exact equivalence with step-by-step decoding
+    /// across ALL cache variants (including ring-buffered `TurboQuantGpu`, `H2oInt8`, `SlidingSink`,
+    /// `KiviQ4`, `BasinQuest`, and `DuoAttention`) while cutting linear/FFN weight reads by `T_q×`.
+    pub fn append_and_attend_chunk(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        h_q: usize,
+        scale: f32,
+    ) -> Result<Tensor> {
+        let t_q = q.dims()[2];
+        let mut outs = Vec::with_capacity(t_q);
+        for j in 0..t_q {
+            let q_j = q.slice(2, j, 1)?;
+            let k_j = k.slice(2, j, 1)?;
+            let v_j = v.slice(2, j, 1)?;
+            self.append(&k_j, &v_j)?;
+            outs.push(self.decode_attend(&q_j, h_q, scale)?);
+        }
+        Tensor::cat(&outs, 2)
+    }
+
     /// Deep-fork this layer's KV state directly on device (fast GPU-to-GPU DMA for Shared Prefix Pools).
     pub fn fork_prefix(&self, device: &Device) -> Result<Self> {
         match self {

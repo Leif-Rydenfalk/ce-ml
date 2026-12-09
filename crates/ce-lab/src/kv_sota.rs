@@ -583,28 +583,25 @@ pub fn run_pool_bench(
             let t0 = Instant::now();
             let mut pool = AgentKvPool::new(device.clone(), max_gpu_slots);
             let mut root = make_cache();
-            let _ = model.forward_with_smart_cache(&prefix_ids, 1, p_len, &mut root)?;
+            let _ = model.forward_with_smart_cache_last(&prefix_ids, 1, p_len, &mut root)?;
             pool.register_prefix("ce-net-sys", root);
 
-            // Wave 1: All 32 agents fork shared prefix + run Turn 1 (triggers 28 automatic LRU swap-outs to CPU RAM!)
+            // Wave 1: All 32 agents fork shared prefix + batched suffix prefill Turn 1 (triggers 28 automatic LRU swap-outs to CPU RAM!)
             for i in 0..n_agents {
                 let sid = format!("agent-{i:02}");
                 pool.fork_session("ce-net-sys", sid.clone())?;
                 let c = pool.activate_session(&sid)?;
-                for &tid in &turn1_ids {
-                    let _ = model.forward_with_smart_cache(&[tid], 1, 1, c)?;
-                }
+                let _ = model.forward_with_smart_cache_last(&turn1_ids, 1, turn1_ids.len(), c)?;
             }
 
-            // Wave 2: Wake agent-00, agent-15, agent-20, agent-31 from CPU RAM and verify Turn 2 bit-exactness!
+            // Wave 2: Wake agent-00, agent-15, agent-20, agent-31 from CPU RAM and verify Turn 2 batched suffix parity!
             let mut max_err = 0.0f32;
             for idx in [0usize, 15, 20, 31] {
                 let sid = format!("agent-{idx:02}");
                 let c = pool.activate_session(&sid)?;
-                let mut last = Vec::new();
-                for &tid in &turn2_ids {
-                    last = model.forward_with_smart_cache(&[tid], 1, 1, c)?.to_vec()?;
-                }
+                let last = model
+                    .forward_with_smart_cache_last(&turn2_ids, 1, turn2_ids.len(), c)?
+                    .to_vec()?;
                 let err = ref_last[..vocab]
                     .iter()
                     .zip(last[..vocab].iter())

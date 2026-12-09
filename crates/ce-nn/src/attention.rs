@@ -340,10 +340,9 @@ impl MultiHeadAttention {
             k = rope.apply(&k, pos_offset)?;
         }
 
-        cache.append(&k, &v)?;
-
         // Fast single-token Flash-Decode path!
         if t_q == 1 {
+            cache.append(&k, &v)?;
             let ctx = cache
                 .decode_attend(&q, self.n_heads, scale)?
                 .permute(&[0, 2, 1, 3])?
@@ -351,7 +350,19 @@ impl MultiHeadAttention {
             return self.o_proj.forward(ctx);
         }
 
-        // Prefill path (T_q > 1, starting from empty cache)
+        // Batched suffix / chunked prefill path (T_q > 1 on a NON-EMPTY cache — e.g. forked
+        // shared prefix or resumed multi-turn AgentKvPool session!). Q/K/V/O and FFN all run as
+        // single batched GEMMs while causal KV append + Flash-Decode stays 100% exact.
+        if pos_offset > 0 {
+            let ctx = cache
+                .append_and_attend_chunk(&q, &k, &v, self.n_heads, scale)?
+                .permute(&[0, 2, 1, 3])?
+                .reshape_exact([b, t_q, d_model])?;
+            return self.o_proj.forward(ctx);
+        }
+
+        // Cold prefill path (T_q > 1, starting from empty cache)
+        cache.append(&k, &v)?;
         let n_rep = self.n_heads / self.n_kv_heads;
         let k_exp = k.repeat_kv(n_rep)?;
         let v_exp = v.repeat_kv(n_rep)?;

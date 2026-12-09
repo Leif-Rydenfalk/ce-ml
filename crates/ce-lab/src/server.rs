@@ -576,10 +576,10 @@ where
             };
             on_route(&route_name, None);
             let m = if prev_360 { &models.smol360_model } else { &models.smol_model };
-            let mut last = Vec::new();
-            for &tid in &prompt_ids[matched_len..] {
-                last = m.forward_with_smart_cache(&[tid], 1, 1, &mut c)?.to_vec()?;
-            }
+            let suffix = &prompt_ids[matched_len..];
+            let last = m
+                .forward_with_smart_cache_last(suffix, 1, suffix.len(), &mut c)?
+                .to_vec()?;
             let tok = sampler.sample(&last[..vocab], &hist);
             (prev_360, c, tok)
         } else if req.mode == "smollm2"
@@ -596,18 +596,21 @@ where
             if let Some(mut c135) = forked_opt {
                 route_name = "prefix_fork_135m_duo_tq".into();
                 on_route(&route_name, None);
-                let mut last = Vec::new();
-                for &tid in &prompt_ids[models.default_sys_prefix_ids.len()..] {
-                    last = models.smol_model.forward_with_smart_cache(&[tid], 1, 1, &mut c135)?.to_vec()?;
-                }
+                let suffix = &prompt_ids[models.default_sys_prefix_ids.len()..];
+                let last = models
+                    .smol_model
+                    .forward_with_smart_cache_last(suffix, 1, suffix.len(), &mut c135)?
+                    .to_vec()?;
                 let tok = sampler.sample(&last[..vocab], &hist);
                 (false, c135, tok)
             } else {
                 route_name = "standalone_135m".into();
                 on_route(&route_name, None);
                 let mut c135 = make_135_cache();
-                let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
-                let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+                let last135 = models
+                    .smol_model
+                    .forward_with_smart_cache_last(&prompt_ids, 1, prompt_ids.len(), &mut c135)?
+                    .to_vec()?;
                 let tok = sampler.sample(&last135[..vocab], &hist);
                 (false, c135, tok)
             }
