@@ -367,7 +367,10 @@ mod tests {
             let _ = model
                 .forward_with_smart_cache(&prefix, 1, prefix.len(), &mut tq_gpu)
                 .unwrap();
-            let mut tq_fork = tq_gpu.fork_prefix(&dev).unwrap();
+            let tq_fork = tq_gpu.fork_prefix(&dev).unwrap();
+            let tq_snap = tq_fork.swap_out_to_ram(&dev).unwrap();
+            assert!(tq_snap.ram_bytes() > 0);
+            let mut tq_restored = SmartKvCache::swap_in_from_ram(&tq_snap, &dev).unwrap();
             let mut g_ref = Vec::new();
             let mut g_fork = Vec::new();
             for &tok in &suffix {
@@ -377,7 +380,7 @@ mod tests {
                     .to_vec()
                     .unwrap();
                 g_fork = model
-                    .forward_with_smart_cache(&[tok], 1, 1, &mut tq_fork)
+                    .forward_with_smart_cache(&[tok], 1, 1, &mut tq_restored)
                     .unwrap()
                     .to_vec()
                     .unwrap();
@@ -388,7 +391,7 @@ mod tests {
                 .zip(g_fork.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            assert_eq!(fork_err, 0.0, "TurboQuantGpu fork_prefix must be bit-exact!");
+            assert_eq!(fork_err, 0.0, "TurboQuantGpu fork_prefix+RAM swap must be bit-exact!");
         });
     }
 }

@@ -1210,6 +1210,8 @@ pub fn kv_turboquant_write(
     k_packed: &mut DeviceU32Buf,
     v_packed: &mut DeviceU32Buf,
     meta: &mut DeviceF32Buf,
+    sink_k: &mut DeviceF32Buf,
+    sink_v: &mut DeviceF32Buf,
     b: usize,
     h_kv: usize,
     t_new: usize,
@@ -1236,6 +1238,8 @@ pub fn kv_turboquant_write(
         k_packed,
         v_packed,
         meta,
+        sink_k,
+        sink_v,
     ) {
         (
             Device::Cpu,
@@ -1244,9 +1248,12 @@ pub fn kv_turboquant_write(
             DeviceU32Buf::Cpu(kp),
             DeviceU32Buf::Cpu(vp),
             DeviceF32Buf::Cpu(mv),
+            DeviceF32Buf::Cpu(sk),
+            DeviceF32Buf::Cpu(sv),
         ) => {
             let end_pos = start_pos + t_new;
             let stream_cap = sink_len + stream_win;
+            let sink_cap = sink_len.max(1);
             let mut buf_a = vec![0.0f32; d];
             let mut buf_b = vec![0.0f32; d];
             let mut idx_a = vec![0u32; d];
@@ -1275,6 +1282,10 @@ pub fn kv_turboquant_write(
 
                         buf_a.copy_from_slice(&kv[off..off + d]);
                         turbo_wht_inplace(&mut buf_a);
+                        if slot < sink_len {
+                            let s_off = ((bi * h_kv + hi) * sink_cap + slot) * d;
+                            sk[s_off..s_off + d].copy_from_slice(&buf_a);
+                        }
                         let k_sq: f32 = buf_a.iter().map(|x| x * x).sum();
                         let k_sigma = (k_sq / d as f32).sqrt().max(1e-7);
                         let mut res_sq = 0.0f32;
@@ -1302,6 +1313,10 @@ pub fn kv_turboquant_write(
 
                         buf_a.copy_from_slice(&vv[off..off + d]);
                         turbo_wht_inplace(&mut buf_a);
+                        if slot < sink_len {
+                            let s_off = ((bi * h_kv + hi) * sink_cap + slot) * d;
+                            sv[s_off..s_off + d].copy_from_slice(&buf_a);
+                        }
                         let v_sq: f32 = buf_a.iter().map(|x| x * x).sum();
                         let v_sigma = (v_sq / d as f32).sqrt().max(1e-7);
                         for j in 0..d {
@@ -1334,6 +1349,8 @@ pub fn kv_turboquant_write(
             DeviceU32Buf::Gpu(kpb),
             DeviceU32Buf::Gpu(vpb),
             DeviceF32Buf::Gpu(mb),
+            DeviceF32Buf::Gpu(skb),
+            DeviceF32Buf::Gpu(svb),
         ) => {
             let total_rows = b * h_kv * t_new;
             let params = KvTurboQuantWriteParams {
@@ -1353,7 +1370,7 @@ pub fn kv_turboquant_write(
             ctx.dispatch(
                 "kv_turboquant_write",
                 kv_kernels::KV_TURBOQUANT_WRITE,
-                &[kb, vb, kpb, vpb, mb],
+                &[kb, vb, kpb, vpb, mb, skb, svb],
                 &params,
                 (total_rows as u32, 1, 1),
             );
@@ -1373,6 +1390,8 @@ pub fn flash_decode_attn_turboquant(
     k_packed: &DeviceU32Buf,
     v_packed: &DeviceU32Buf,
     meta: &DeviceF32Buf,
+    sink_k: &DeviceF32Buf,
+    sink_v: &DeviceF32Buf,
     b: usize,
     h_q: usize,
     h_kv: usize,
@@ -1388,17 +1407,28 @@ pub fn flash_decode_attn_turboquant(
     let v_words = (d + 9) / 10;
     let q_raw = q.raw();
     let out_shape = Shape::new(vec![b, h_q, 1, d]);
-    match (&q_raw.device, &q_raw.storage, k_packed, v_packed, meta) {
+    match (
+        &q_raw.device,
+        &q_raw.storage,
+        k_packed,
+        v_packed,
+        meta,
+        sink_k,
+        sink_v,
+    ) {
         (
             Device::Cpu,
             Storage::Cpu(qv),
             DeviceU32Buf::Cpu(kp),
             DeviceU32Buf::Cpu(vp),
             DeviceF32Buf::Cpu(mv),
+            DeviceF32Buf::Cpu(sk),
+            DeviceF32Buf::Cpu(sv),
         ) => {
             let n_rep = h_q / h_kv;
             let qjl_factor = (std::f32::consts::FRAC_PI_2).sqrt() / (d as f32);
             let stream_cap = sink_len + stream_win;
+            let sink_cap = sink_len.max(1);
             let mut out = vec![0.0f32; b * h_q * d];
             for bi in 0..b {
                 for hq in 0..h_q {
@@ -1416,28 +1446,39 @@ pub fn flash_decode_attn_turboquant(
                     turbo_wht_inplace(&mut q_qjl);
 
                     let slot_base = (bi * h_kv + hkv) * capacity;
+                    let sink_base = (bi * h_kv + hkv) * sink_cap;
                     let mut scores = vec![0.0f32; valid_len];
                     let mut m = f32::NEG_INFINITY;
                     for t in 0..valid_len {
-                        let slot_idx = slot_base + t;
-                        let k_sigma = mv[slot_idx * 3];
-                        let qjl_res_norm = mv[slot_idx * 3 + 1];
-                        let k_off = slot_idx * d8;
-                        let mut dot_hat = 0.0f32;
-                        let mut dot_qjl = 0.0f32;
-                        for g in 0..d8 {
-                            let word = kp[k_off + g];
-                            let base_d = g * 8;
-                            for r in 0..8 {
-                                let nib = (word >> (r * 4)) & 0xF;
-                                let idx3 = (nib & 7) as usize;
-                                let sgn = if (nib & 8) != 0 { 1.0 } else { -1.0 };
-                                let dim = base_d + r;
-                                dot_hat += q_rot[dim] * TURBO_LLOYD_3BIT[idx3];
-                                dot_qjl += q_qjl[dim] * sgn;
+                        let s = if t < sink_len {
+                            let s_off = (sink_base + t) * d;
+                            let dot: f32 = q_rot
+                                .iter()
+                                .zip(sk[s_off..s_off + d].iter())
+                                .map(|(a, b)| a * b)
+                                .sum();
+                            dot * scale
+                        } else {
+                            let slot_idx = slot_base + t;
+                            let k_sigma = mv[slot_idx * 3];
+                            let qjl_res_norm = mv[slot_idx * 3 + 1];
+                            let k_off = slot_idx * d8;
+                            let mut dot_hat = 0.0f32;
+                            let mut dot_qjl = 0.0f32;
+                            for g in 0..d8 {
+                                let word = kp[k_off + g];
+                                let base_d = g * 8;
+                                for r in 0..8 {
+                                    let nib = (word >> (r * 4)) & 0xF;
+                                    let idx3 = (nib & 7) as usize;
+                                    let sgn = if (nib & 8) != 0 { 1.0 } else { -1.0 };
+                                    let dim = base_d + r;
+                                    dot_hat += q_rot[dim] * TURBO_LLOYD_3BIT[idx3];
+                                    dot_qjl += q_qjl[dim] * sgn;
+                                }
                             }
-                        }
-                        let s = (dot_hat * k_sigma + qjl_factor * qjl_res_norm * dot_qjl) * scale;
+                            (dot_hat * k_sigma + qjl_factor * qjl_res_norm * dot_qjl) * scale
+                        };
                         scores[t] = s;
                         if s > m {
                             m = s;
@@ -1451,13 +1492,21 @@ pub fn flash_decode_attn_turboquant(
                     let inv = 1.0 / sum.max(1e-20);
                     let mut v_acc = vec![0.0f32; d];
                     for t in 0..valid_len {
-                        let slot_idx = slot_base + t;
-                        let wp = scores[t] * inv * mv[slot_idx * 3 + 2];
-                        let v_off = slot_idx * v_words;
-                        for di in 0..d {
-                            let word = vp[v_off + di / 10];
-                            let idx3 = ((word >> ((di % 10) * 3)) & 7) as usize;
-                            v_acc[di] += wp * TURBO_LLOYD_3BIT[idx3];
+                        let p = scores[t] * inv;
+                        if t < sink_len {
+                            let s_off = (sink_base + t) * d;
+                            for di in 0..d {
+                                v_acc[di] += p * sv[s_off + di];
+                            }
+                        } else {
+                            let slot_idx = slot_base + t;
+                            let wp = p * mv[slot_idx * 3 + 2];
+                            let v_off = slot_idx * v_words;
+                            for di in 0..d {
+                                let word = vp[v_off + di / 10];
+                                let idx3 = ((word >> ((di % 10) * 3)) & 7) as usize;
+                                v_acc[di] += wp * TURBO_LLOYD_3BIT[idx3];
+                            }
                         }
                     }
                     turbo_wht_inplace(&mut v_acc);
@@ -1475,6 +1524,8 @@ pub fn flash_decode_attn_turboquant(
             DeviceU32Buf::Gpu(kpb),
             DeviceU32Buf::Gpu(vpb),
             DeviceF32Buf::Gpu(mb),
+            DeviceF32Buf::Gpu(skb),
+            DeviceF32Buf::Gpu(svb),
         ) => {
             let out_buf = ctx.alloc_f32(b * h_q * d);
             let params = FlashDecodeTurboQuantParams {
@@ -1494,7 +1545,7 @@ pub fn flash_decode_attn_turboquant(
             ctx.dispatch(
                 "flash_decode_attn_turboquant",
                 kv_kernels::FLASH_DECODE_ATTN_TURBOQUANT,
-                &[qb, kpb, vpb, mb, &out_buf],
+                &[qb, kpb, vpb, mb, skb, svb, &out_buf],
                 &params,
                 ((b * h_q) as u32, 1, 1),
             );

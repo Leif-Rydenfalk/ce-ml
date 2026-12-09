@@ -1269,7 +1269,9 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> k_packed: array<u32>;
 @group(0) @binding(3) var<storage, read_write> v_packed: array<u32>;
 @group(0) @binding(4) var<storage, read_write> tq_meta: array<f32>;
-@group(0) @binding(5) var<uniform> p: Params;
+@group(0) @binding(5) var<storage, read_write> sink_k: array<f32>;
+@group(0) @binding(6) var<storage, read_write> sink_v: array<f32>;
+@group(0) @binding(7) var<uniform> p: Params;
 
 var<private> LLOYD: array<f32, 8> = array<f32, 8>(
     -2.1519457, -1.3439093, -0.7560053, -0.2450942,
@@ -1363,10 +1365,14 @@ fn main(
     }
 
     var local_sq: f32 = 0.0;
+    let sink_off = ((bi * p.h_kv + hi) * max(p.sink_len, 1u) + min(slot, max(p.sink_len, 1u) - 1u)) * p.d;
     j = tid;
     while (j < p.d) {
         let v = sh_a[j] * inv_sqrt_d;
         sh_a[j] = v;
+        if (slot < p.sink_len) {
+            sink_k[sink_off + j] = v;
+        }
         local_sq = local_sq + v * v;
         j = j + 64u;
     }
@@ -1469,6 +1475,9 @@ fn main(
     while (j < p.d) {
         let v = sh_a[j] * inv_sqrt_d;
         sh_a[j] = v;
+        if (slot < p.sink_len) {
+            sink_v[sink_off + j] = v;
+        }
         v_sq = v_sq + v * v;
         j = j + 64u;
     }
@@ -1537,8 +1546,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> k_packed: array<u32>;
 @group(0) @binding(2) var<storage, read> v_packed: array<u32>;
 @group(0) @binding(3) var<storage, read> tq_meta: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
-@group(0) @binding(5) var<uniform> p: Params;
+@group(0) @binding(4) var<storage, read> sink_k: array<f32>;
+@group(0) @binding(5) var<storage, read> sink_v: array<f32>;
+@group(0) @binding(6) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(7) var<uniform> p: Params;
 
 var<private> LLOYD: array<f32, 8> = array<f32, 8>(
     -2.1519457, -1.3439093, -0.7560053, -0.2450942,
@@ -1654,28 +1665,38 @@ fn main(
         let tile_len = min(64u, valid_len - t_start);
 
         var score: f32 = -3.4028234e38;
+        let sink_base = (bi * p.h_kv + hkv) * max(p.sink_len, 1u);
         if (t < valid_len) {
-            let slot_idx = slot_base + t;
-            let m_off = slot_idx * 3u;
-            let k_sigma = tq_meta[m_off];
-            let qjl_res_norm = tq_meta[m_off + 1u];
-            let k_off = slot_idx * p.d8;
-
-            var dot_hat: f32 = 0.0;
-            var dot_qjl: f32 = 0.0;
-            for (var g: u32 = 0u; g < p.d8; g = g + 1u) {
-                let word = k_packed[k_off + g];
-                let base_d = g * 8u;
-                for (var r: u32 = 0u; r < 8u; r = r + 1u) {
-                    let nib = (word >> (r * 4u)) & 0xFu;
-                    let idx3 = nib & 7u;
-                    let sgn = select(-1.0, 1.0, (nib & 8u) != 0u);
-                    let dim = base_d + r;
-                    dot_hat = dot_hat + sh_q_rot[dim] * LLOYD[idx3];
-                    dot_qjl = dot_qjl + sh_q_qjl[dim] * sgn;
+            if (t < p.sink_len) {
+                let s_off = (sink_base + t) * p.d;
+                var dot_exact: f32 = 0.0;
+                for (var dim: u32 = 0u; dim < p.d; dim = dim + 1u) {
+                    dot_exact = dot_exact + sh_q_rot[dim] * sink_k[s_off + dim];
                 }
+                score = dot_exact * p.scale;
+            } else {
+                let slot_idx = slot_base + t;
+                let m_off = slot_idx * 3u;
+                let k_sigma = tq_meta[m_off];
+                let qjl_res_norm = tq_meta[m_off + 1u];
+                let k_off = slot_idx * p.d8;
+
+                var dot_hat: f32 = 0.0;
+                var dot_qjl: f32 = 0.0;
+                for (var g: u32 = 0u; g < p.d8; g = g + 1u) {
+                    let word = k_packed[k_off + g];
+                    let base_d = g * 8u;
+                    for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                        let nib = (word >> (r * 4u)) & 0xFu;
+                        let idx3 = nib & 7u;
+                        let sgn = select(-1.0, 1.0, (nib & 8u) != 0u);
+                        let dim = base_d + r;
+                        dot_hat = dot_hat + sh_q_rot[dim] * LLOYD[idx3];
+                        dot_qjl = dot_qjl + sh_q_qjl[dim] * sgn;
+                    }
+                }
+                score = (dot_hat * k_sigma + qjl_factor * qjl_res_norm * dot_qjl) * p.scale;
             }
-            score = (dot_hat * k_sigma + qjl_factor * qjl_res_norm * dot_qjl) * p.scale;
         }
         sh_scores[tid] = score;
         sh_red[tid] = score;
@@ -1722,11 +1743,16 @@ fn main(
             let w_idx = di / 10u;
             let bit_sh = (di % 10u) * 3u;
             for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
-                let slot_idx = slot_base + t_start + k;
-                let v_sigma = tq_meta[slot_idx * 3u + 2u];
-                let word = v_packed[slot_idx * p.v_words + w_idx];
-                let idx3 = (word >> bit_sh) & 7u;
-                acc = acc + sh_scores[k] * v_sigma * LLOYD[idx3];
+                let tk = t_start + k;
+                if (tk < p.sink_len) {
+                    acc = acc + sh_scores[k] * sink_v[(sink_base + tk) * p.d + di];
+                } else {
+                    let slot_idx = slot_base + tk;
+                    let v_sigma = tq_meta[slot_idx * 3u + 2u];
+                    let word = v_packed[slot_idx * p.v_words + w_idx];
+                    let idx3 = (word >> bit_sh) & 7u;
+                    acc = acc + sh_scores[k] * v_sigma * LLOYD[idx3];
+                }
             }
             sh_out[di] = acc;
             di = di + 64u;
