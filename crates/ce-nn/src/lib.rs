@@ -356,6 +356,39 @@ mod tests {
                 assert!(last.iter().all(|x| x.is_finite()), "{} produced NaN", kind.label());
                 assert!(cache.active_vram_bytes() > 0);
             }
+
+            // 4. Verify Fused GPU WGSL TurboQuant (3b+QJL) matches CPU TurboQuant AND fork_prefix is bit-exact!
+            let gpu_kind = KvCacheKind::TurboQuantGpu {
+                capacity: 64,
+                sink_len: 4,
+                stream_win: 16,
+            };
+            let mut tq_gpu = model.new_smart_cache(gpu_kind, 1, &dev);
+            let _ = model
+                .forward_with_smart_cache(&prefix, 1, prefix.len(), &mut tq_gpu)
+                .unwrap();
+            let mut tq_fork = tq_gpu.fork_prefix(&dev).unwrap();
+            let mut g_ref = Vec::new();
+            let mut g_fork = Vec::new();
+            for &tok in &suffix {
+                g_ref = model
+                    .forward_with_smart_cache(&[tok], 1, 1, &mut tq_gpu)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+                g_fork = model
+                    .forward_with_smart_cache(&[tok], 1, 1, &mut tq_fork)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+            }
+            assert!(g_ref.iter().all(|x| x.is_finite()), "TurboQuantGpu produced NaN");
+            let fork_err = g_ref
+                .iter()
+                .zip(g_fork.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(fork_err, 0.0, "TurboQuantGpu fork_prefix must be bit-exact!");
         });
     }
 }

@@ -54,6 +54,14 @@ pub enum KvCacheKind {
         recent_len: usize,
         retrieval_heads: usize,
     },
+    /// **Fused GPU-Resident TurboQuant (WHT + 3-bit Lloyd-Max + 1-bit QJL) + DuoAttention**:
+    /// Zero CPU readback! Packs 3b+1b K & 3b V directly into GPU VRAM (`~3.5 bits/val`, `7.11×` vs FP32)
+    /// and runs fused WGSL `KV_TURBOQUANT_WRITE` + `FLASH_DECODE_ATTN_TURBOQUANT`!
+    TurboQuantGpu {
+        capacity: usize,
+        sink_len: usize,
+        stream_win: usize,
+    },
 }
 
 impl KvCacheKind {
@@ -89,6 +97,7 @@ impl KvCacheKind {
                 recent_len,
                 retrieval_heads,
             } => format!("DuoAttn (ret={retrieval_heads},{sink_len}+{recent_len})"),
+            Self::TurboQuantGpu { .. } => "TurboQuant-GPU WGSL (3b+QJL)".into(),
         }
     }
 }
@@ -206,6 +215,20 @@ pub enum SmartLayerKvCache {
     TurboQuantQjl(TurboQuantLayer),
     BasinQuest(BasinQuestLayer),
     DuoAttention(DuoAttentionLayer),
+    /// Fused zero-readback GPU-resident TurboQuant (3b Lloyd-Max + 1b QJL) + optional DuoAttention bitmask!
+    TurboQuantGpu {
+        k_packed: DeviceU32Buf,
+        v_packed: DeviceU32Buf,
+        meta: DeviceF32Buf,
+        b: usize,
+        h_kv: usize,
+        d: usize,
+        capacity: usize,
+        seq_len: usize,
+        sink_len: usize,
+        stream_win: usize,
+        retrieval_mask_bits: u32,
+    },
 }
 
 impl SmartLayerKvCache {
@@ -341,6 +364,28 @@ impl SmartLayerKvCache {
                 recent_len,
                 retrieval_heads,
             )),
+            KvCacheKind::TurboQuantGpu {
+                capacity,
+                sink_len,
+                stream_win,
+            } => {
+                let d8 = head_dim / 8;
+                let v_words = (head_dim + 9) / 10;
+                let slots = batch * h_kv * capacity;
+                Self::TurboQuantGpu {
+                    k_packed: DeviceU32Buf::zeros(slots * d8, device),
+                    v_packed: DeviceU32Buf::zeros(slots * v_words, device),
+                    meta: DeviceF32Buf::zeros(slots * 3, device),
+                    b: batch,
+                    h_kv,
+                    d: head_dim,
+                    capacity,
+                    seq_len: 0,
+                    sink_len,
+                    stream_win,
+                    retrieval_mask_bits: u32::MAX, // all heads retrieval by default
+                }
+            }
         }
     }
 
@@ -358,6 +403,7 @@ impl SmartLayerKvCache {
             Self::TurboQuantQjl(l) => l.seq_len,
             Self::BasinQuest(l) => l.seq_len,
             Self::DuoAttention(l) => l.seq_len,
+            Self::TurboQuantGpu { seq_len, .. } => *seq_len,
         }
     }
 
@@ -434,6 +480,27 @@ impl SmartLayerKvCache {
             Self::TurboQuantQjl(l) => l.active_vram_bytes(),
             Self::BasinQuest(l) => l.active_vram_bytes(),
             Self::DuoAttention(l) => l.active_vram_bytes(),
+            Self::TurboQuantGpu {
+                b,
+                h_kv,
+                d,
+                seq_len,
+                sink_len,
+                stream_win,
+                retrieval_mask_bits,
+                ..
+            } => {
+                let d8 = d / 8;
+                let v_words = (d + 9) / 10;
+                let bytes_per_slot = (d8 + v_words + 3) * 4;
+                let stream_cap = sink_len + stream_win;
+                let mut total_slots = 0usize;
+                for h in 0..*h_kv {
+                    let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
+                    total_slots += if is_ret { *seq_len } else { (*seq_len).min(stream_cap) };
+                }
+                b * total_slots * bytes_per_slot
+            }
         }
     }
 
@@ -468,6 +535,12 @@ impl SmartLayerKvCache {
                 dev_page_table,
                 ..
             } => k_pool.byte_len() + v_pool.byte_len() + dev_page_table.byte_len(),
+            Self::TurboQuantGpu {
+                k_packed,
+                v_packed,
+                meta,
+                ..
+            } => k_packed.byte_len() + v_packed.byte_len() + meta.byte_len(),
         }
     }
 
@@ -732,6 +805,44 @@ impl SmartLayerKvCache {
             Self::TurboQuantQjl(l) => l.append(new_k, new_v),
             Self::BasinQuest(l) => l.append(new_k, new_v),
             Self::DuoAttention(l) => l.append(new_k, new_v),
+            Self::TurboQuantGpu {
+                k_packed,
+                v_packed,
+                meta,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+                sink_len,
+                stream_win,
+                retrieval_mask_bits,
+            } => {
+                if *seq_len + t_new > *capacity && *retrieval_mask_bits != 0 {
+                    return Err(TensorError::InvalidArg(format!(
+                        "TurboQuantGpu overflow: {} + {} > {}",
+                        *seq_len, t_new, *capacity
+                    )));
+                }
+                kv_ops::kv_turboquant_write(
+                    new_k,
+                    new_v,
+                    k_packed,
+                    v_packed,
+                    meta,
+                    *b,
+                    *h_kv,
+                    t_new,
+                    *d,
+                    *capacity,
+                    *seq_len,
+                    *sink_len,
+                    *stream_win,
+                    *retrieval_mask_bits,
+                )?;
+                *seq_len += t_new;
+                Ok(())
+            }
         }
     }
 
@@ -831,6 +942,34 @@ impl SmartLayerKvCache {
             Self::TurboQuantQjl(l) => l.decode_attend(q, h_q, scale),
             Self::BasinQuest(l) => l.decode_attend(q, h_q, scale),
             Self::DuoAttention(l) => l.decode_attend(q, h_q, scale),
+            Self::TurboQuantGpu {
+                k_packed,
+                v_packed,
+                meta,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+                sink_len,
+                stream_win,
+                retrieval_mask_bits,
+            } => kv_ops::flash_decode_attn_turboquant(
+                q,
+                k_packed,
+                v_packed,
+                meta,
+                *b,
+                h_q,
+                *h_kv,
+                *d,
+                *capacity,
+                *seq_len,
+                *sink_len,
+                *stream_win,
+                *retrieval_mask_bits,
+                scale,
+            ),
         }
     }
 
@@ -883,6 +1022,31 @@ impl SmartLayerKvCache {
             Self::TurboQuantQjl(l) => Ok(Self::TurboQuantQjl(l.clone())),
             Self::BasinQuest(l) => Ok(Self::BasinQuest(l.clone())),
             Self::DuoAttention(l) => Ok(Self::DuoAttention(l.clone())),
+            Self::TurboQuantGpu {
+                k_packed,
+                v_packed,
+                meta,
+                b,
+                h_kv,
+                d,
+                capacity,
+                seq_len,
+                sink_len,
+                stream_win,
+                retrieval_mask_bits,
+            } => Ok(Self::TurboQuantGpu {
+                k_packed: k_packed.clone_device(device)?,
+                v_packed: v_packed.clone_device(device)?,
+                meta: meta.clone_device(device)?,
+                b: *b,
+                h_kv: *h_kv,
+                d: *d,
+                capacity: *capacity,
+                seq_len: *seq_len,
+                sink_len: *sink_len,
+                stream_win: *stream_win,
+                retrieval_mask_bits: *retrieval_mask_bits,
+            }),
             _ => Err(TensorError::InvalidArg(
                 "fork_prefix currently supports PreallocFlash, QuantizedInt8, Concat, and SOTA KV caches".into(),
             )),
@@ -1116,6 +1280,54 @@ impl SmartKvCache {
             kind: KvCacheKind::TurboQuantQjl {
                 sink_len,
                 recent_len,
+            },
+            layers,
+        }
+    }
+
+    /// Construct a **Fused Zero-Readback GPU-Resident `Duo + TurboQuant` (3b+QJL)** cache!
+    /// Uses `KV_TURBOQUANT_WRITE` + `FLASH_DECODE_ATTN_TURBOQUANT` directly on GPU VRAM!
+    pub fn new_duo_turboquant_gpu(
+        capacity: usize,
+        sink_len: usize,
+        stream_win: usize,
+        retrieval_masks: &[Vec<bool>],
+        head_dim: usize,
+        device: &Device,
+    ) -> Self {
+        let h_kv = retrieval_masks.first().map(|m| m.len()).unwrap_or(1);
+        let d8 = head_dim / 8;
+        let v_words = (head_dim + 9) / 10;
+        let slots = h_kv * capacity;
+        let layers = retrieval_masks
+            .iter()
+            .map(|mask| {
+                let mut bits = 0u32;
+                for (h, &is_ret) in mask.iter().enumerate() {
+                    if is_ret && h < 32 {
+                        bits |= 1u32 << h;
+                    }
+                }
+                SmartLayerKvCache::TurboQuantGpu {
+                    k_packed: DeviceU32Buf::zeros(slots * d8, device),
+                    v_packed: DeviceU32Buf::zeros(slots * v_words, device),
+                    meta: DeviceF32Buf::zeros(slots * 3, device),
+                    b: 1,
+                    h_kv,
+                    d: head_dim,
+                    capacity,
+                    seq_len: 0,
+                    sink_len,
+                    stream_win,
+                    retrieval_mask_bits: bits,
+                }
+            })
+            .collect();
+        Self {
+            kind: KvCacheKind::TurboQuantGpu {
+                capacity,
+                sink_len,
+                stream_win,
             },
             layers,
         }

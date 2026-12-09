@@ -323,6 +323,25 @@ impl TransformerLM {
         )
     }
 
+    /// Construct a **Fused Zero-Readback GPU-Resident `Duo + TurboQuant` (3b+QJL)** cache!
+    pub fn new_duo_turboquant_gpu_cache(
+        &self,
+        capacity: usize,
+        sink_len: usize,
+        stream_win: usize,
+        retrieval_masks: &[Vec<bool>],
+        device: &ce_tensor::Device,
+    ) -> crate::kv_cache::SmartKvCache {
+        crate::kv_cache::SmartKvCache::new_duo_turboquant_gpu(
+            capacity,
+            sink_len,
+            stream_win,
+            retrieval_masks,
+            self.config.head_dim(),
+            device,
+        )
+    }
+
     /// **DuoAttention Retrieval-Head Calibration Probe (zero retraining!)**:
     /// Runs ONE single forward pass on `probe_tokens` and scores every `(layer, h_kv)` head by its
     /// peak attention mass placed on the calibration target span `target_span` (e.g. a distant code

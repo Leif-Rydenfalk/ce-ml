@@ -207,12 +207,26 @@ impl GpuContext {
         if let Some(p) = map.get(name) {
             return Arc::clone(p);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let info = pollster::block_on(shader.get_compilation_info());
+            for msg in &info.messages {
+                if matches!(msg.message_type, wgpu::CompilationMessageType::Error) {
+                    eprintln!("[WGSL ERROR in {name}] {:?}: {}", msg.location, msg.message);
+                }
+            }
+            if let Some(err) = pollster::block_on(_guard.pop()) {
+                panic!("WGSL shader '{name}' failed: {err}");
+            }
+        }
         let pipeline = Arc::new(
             self.device
                 .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {

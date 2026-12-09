@@ -1114,3 +1114,398 @@ pub fn flash_decode_mla_int8(
         _ => Err(TensorError::DeviceMismatch("q_abs".into(), "mla_int8_cache".into())),
     }
 }
+
+// ── 7. Fused GPU TurboQuant (WHT + 3-bit Lloyd-Max + 1-bit QJL) + DuoAttention ──
+
+const TURBO_LLOYD_3BIT: [f32; 8] = [
+    -2.1519457, -1.3439093, -0.7560053, -0.2450942,
+     0.2450942,  0.7560053,  1.3439093,  2.1519457,
+];
+
+#[inline]
+fn turbo_rademacher_sign(idx: u32) -> f32 {
+    let mut x = idx.wrapping_mul(0x9E3779B9).wrapping_add(0x7F4A7C15);
+    x = (x ^ (x >> 16)).wrapping_mul(0x85EBCA6B);
+    x = (x ^ (x >> 13)).wrapping_mul(0xC2B2AE35);
+    x ^= x >> 16;
+    if (x & 1) == 0 { 1.0 } else { -1.0 }
+}
+
+#[inline]
+fn turbo_wht_inplace(v: &mut [f32]) {
+    let n = v.len();
+    let mut h = 1usize;
+    while h < n {
+        let mut i = 0;
+        while i < n {
+            for j in i..(i + h) {
+                let x = v[j];
+                let y = v[j + h];
+                v[j] = x + y;
+                v[j + h] = x - y;
+            }
+            i += h * 2;
+        }
+        h *= 2;
+    }
+    let inv = 1.0 / (n as f32).sqrt();
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+#[inline]
+fn turbo_quant_3bit(z: f32) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_d = f32::INFINITY;
+    for (i, &c) in TURBO_LLOYD_3BIT.iter().enumerate() {
+        let d = (z - c).abs();
+        if d < best_d {
+            best_d = d;
+            best_i = i as u32;
+        }
+    }
+    best_i
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct KvTurboQuantWriteParams {
+    b: u32,
+    h_kv: u32,
+    t_new: u32,
+    d: u32,
+    capacity: u32,
+    start_pos: u32,
+    sink_len: u32,
+    stream_win: u32,
+    retrieval_mask_bits: u32,
+    d8: u32,
+    v_words: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashDecodeTurboQuantParams {
+    b: u32,
+    h_q: u32,
+    h_kv: u32,
+    d: u32,
+    capacity: u32,
+    seq_len: u32,
+    sink_len: u32,
+    stream_win: u32,
+    retrieval_mask_bits: u32,
+    d8: u32,
+    v_words: u32,
+    scale: f32,
+}
+
+/// Fused GPU/CPU TurboQuant (WHT + 3-bit Lloyd-Max + 1-bit QJL) + DuoAttention KV cache write.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_turboquant_write(
+    src_k: &Tensor,
+    src_v: &Tensor,
+    k_packed: &mut DeviceU32Buf,
+    v_packed: &mut DeviceU32Buf,
+    meta: &mut DeviceF32Buf,
+    b: usize,
+    h_kv: usize,
+    t_new: usize,
+    d: usize,
+    capacity: usize,
+    start_pos: usize,
+    sink_len: usize,
+    stream_win: usize,
+    retrieval_mask_bits: u32,
+) -> Result<()> {
+    if !d.is_power_of_two() || d < 8 || d > 256 {
+        return Err(TensorError::InvalidArg(format!(
+            "TurboQuant GPU requires power-of-two head_dim in [8, 256], got {d}"
+        )));
+    }
+    let d8 = d / 8;
+    let v_words = (d + 9) / 10;
+    let k_raw = src_k.raw();
+    let v_raw = src_v.raw();
+    match (
+        &k_raw.device,
+        &k_raw.storage,
+        &v_raw.storage,
+        k_packed,
+        v_packed,
+        meta,
+    ) {
+        (
+            Device::Cpu,
+            Storage::Cpu(kv),
+            Storage::Cpu(vv),
+            DeviceU32Buf::Cpu(kp),
+            DeviceU32Buf::Cpu(vp),
+            DeviceF32Buf::Cpu(mv),
+        ) => {
+            let end_pos = start_pos + t_new;
+            let stream_cap = sink_len + stream_win;
+            let mut buf_a = vec![0.0f32; d];
+            let mut buf_b = vec![0.0f32; d];
+            let mut idx_a = vec![0u32; d];
+            for bi in 0..b {
+                for hi in 0..h_kv {
+                    let is_ret = ((retrieval_mask_bits >> (hi & 31)) & 1) != 0;
+                    for ti in 0..t_new {
+                        let logical_pos = start_pos + ti;
+                        let slot = if is_ret {
+                            logical_pos
+                        } else {
+                            if logical_pos >= sink_len && logical_pos + stream_win < end_pos {
+                                continue;
+                            }
+                            if logical_pos >= stream_cap {
+                                sink_len + ((logical_pos - sink_len) % stream_win.max(1))
+                            } else {
+                                logical_pos
+                            }
+                        };
+                        if slot >= capacity {
+                            continue;
+                        }
+                        let row = (bi * h_kv + hi) * t_new + ti;
+                        let off = row * d;
+
+                        buf_a.copy_from_slice(&kv[off..off + d]);
+                        turbo_wht_inplace(&mut buf_a);
+                        let k_sq: f32 = buf_a.iter().map(|x| x * x).sum();
+                        let k_sigma = (k_sq / d as f32).sqrt().max(1e-7);
+                        let mut res_sq = 0.0f32;
+                        for j in 0..d {
+                            let qi = turbo_quant_3bit(buf_a[j] / k_sigma);
+                            idx_a[j] = qi;
+                            let r = buf_a[j] - TURBO_LLOYD_3BIT[qi as usize] * k_sigma;
+                            res_sq += r * r;
+                            buf_b[j] = r * turbo_rademacher_sign(j as u32);
+                        }
+                        let qjl_res_norm = res_sq.sqrt();
+                        turbo_wht_inplace(&mut buf_b);
+
+                        let slot_idx = (bi * h_kv + hi) * capacity + slot;
+                        let k_dst = slot_idx * d8;
+                        for g in 0..d8 {
+                            let mut word = 0u32;
+                            for r in 0..8 {
+                                let dim = g * 8 + r;
+                                let sgn_bit = if buf_b[dim] >= 0.0 { 8u32 } else { 0u32 };
+                                word |= ((idx_a[dim] & 7) | sgn_bit) << (r * 4);
+                            }
+                            kp[k_dst + g] = word;
+                        }
+
+                        buf_a.copy_from_slice(&vv[off..off + d]);
+                        turbo_wht_inplace(&mut buf_a);
+                        let v_sq: f32 = buf_a.iter().map(|x| x * x).sum();
+                        let v_sigma = (v_sq / d as f32).sqrt().max(1e-7);
+                        for j in 0..d {
+                            idx_a[j] = turbo_quant_3bit(buf_a[j] / v_sigma);
+                        }
+                        let v_dst = slot_idx * v_words;
+                        for g in 0..v_words {
+                            let mut word = 0u32;
+                            for r in 0..10 {
+                                let dim = g * 10 + r;
+                                if dim < d {
+                                    word |= (idx_a[dim] & 7) << (r * 3);
+                                }
+                            }
+                            vp[v_dst + g] = word;
+                        }
+                        let m_off = slot_idx * 3;
+                        mv[m_off] = k_sigma;
+                        mv[m_off + 1] = qjl_res_norm;
+                        mv[m_off + 2] = v_sigma;
+                    }
+                }
+            }
+            Ok(())
+        }
+        (
+            Device::Gpu(ctx),
+            Storage::Gpu(kb),
+            Storage::Gpu(vb),
+            DeviceU32Buf::Gpu(kpb),
+            DeviceU32Buf::Gpu(vpb),
+            DeviceF32Buf::Gpu(mb),
+        ) => {
+            let total_rows = b * h_kv * t_new;
+            let params = KvTurboQuantWriteParams {
+                b: b as u32,
+                h_kv: h_kv as u32,
+                t_new: t_new as u32,
+                d: d as u32,
+                capacity: capacity as u32,
+                start_pos: start_pos as u32,
+                sink_len: sink_len as u32,
+                stream_win: stream_win as u32,
+                retrieval_mask_bits,
+                d8: d8 as u32,
+                v_words: v_words as u32,
+                _pad: 0,
+            };
+            ctx.dispatch(
+                "kv_turboquant_write",
+                kv_kernels::KV_TURBOQUANT_WRITE,
+                &[kb, vb, kpb, vpb, mb],
+                &params,
+                (total_rows as u32, 1, 1),
+            );
+            Ok(())
+        }
+        _ => Err(TensorError::DeviceMismatch(
+            "src_kv".into(),
+            "turboquant_cache".into(),
+        )),
+    }
+}
+
+/// Fused GPU/CPU Flash-Decode Attention reading packed 3-bit Lloyd-Max + 1-bit QJL KV directly from VRAM!
+#[allow(clippy::too_many_arguments)]
+pub fn flash_decode_attn_turboquant(
+    q: &Tensor,
+    k_packed: &DeviceU32Buf,
+    v_packed: &DeviceU32Buf,
+    meta: &DeviceF32Buf,
+    b: usize,
+    h_q: usize,
+    h_kv: usize,
+    d: usize,
+    capacity: usize,
+    seq_len: usize,
+    sink_len: usize,
+    stream_win: usize,
+    retrieval_mask_bits: u32,
+    scale: f32,
+) -> Result<Tensor> {
+    let d8 = d / 8;
+    let v_words = (d + 9) / 10;
+    let q_raw = q.raw();
+    let out_shape = Shape::new(vec![b, h_q, 1, d]);
+    match (&q_raw.device, &q_raw.storage, k_packed, v_packed, meta) {
+        (
+            Device::Cpu,
+            Storage::Cpu(qv),
+            DeviceU32Buf::Cpu(kp),
+            DeviceU32Buf::Cpu(vp),
+            DeviceF32Buf::Cpu(mv),
+        ) => {
+            let n_rep = h_q / h_kv;
+            let qjl_factor = (std::f32::consts::FRAC_PI_2).sqrt() / (d as f32);
+            let stream_cap = sink_len + stream_win;
+            let mut out = vec![0.0f32; b * h_q * d];
+            for bi in 0..b {
+                for hq in 0..h_q {
+                    let hkv = hq / n_rep;
+                    let is_ret = ((retrieval_mask_bits >> (hkv & 31)) & 1) != 0;
+                    let valid_len = if is_ret { seq_len } else { seq_len.min(stream_cap) };
+                    let q_off = (bi * h_q + hq) * d;
+                    let mut q_rot = qv[q_off..q_off + d].to_vec();
+                    turbo_wht_inplace(&mut q_rot);
+                    let mut q_qjl: Vec<f32> = q_rot
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &x)| x * turbo_rademacher_sign(j as u32))
+                        .collect();
+                    turbo_wht_inplace(&mut q_qjl);
+
+                    let slot_base = (bi * h_kv + hkv) * capacity;
+                    let mut scores = vec![0.0f32; valid_len];
+                    let mut m = f32::NEG_INFINITY;
+                    for t in 0..valid_len {
+                        let slot_idx = slot_base + t;
+                        let k_sigma = mv[slot_idx * 3];
+                        let qjl_res_norm = mv[slot_idx * 3 + 1];
+                        let k_off = slot_idx * d8;
+                        let mut dot_hat = 0.0f32;
+                        let mut dot_qjl = 0.0f32;
+                        for g in 0..d8 {
+                            let word = kp[k_off + g];
+                            let base_d = g * 8;
+                            for r in 0..8 {
+                                let nib = (word >> (r * 4)) & 0xF;
+                                let idx3 = (nib & 7) as usize;
+                                let sgn = if (nib & 8) != 0 { 1.0 } else { -1.0 };
+                                let dim = base_d + r;
+                                dot_hat += q_rot[dim] * TURBO_LLOYD_3BIT[idx3];
+                                dot_qjl += q_qjl[dim] * sgn;
+                            }
+                        }
+                        let s = (dot_hat * k_sigma + qjl_factor * qjl_res_norm * dot_qjl) * scale;
+                        scores[t] = s;
+                        if s > m {
+                            m = s;
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for s in &mut scores {
+                        *s = (*s - m).exp();
+                        sum += *s;
+                    }
+                    let inv = 1.0 / sum.max(1e-20);
+                    let mut v_acc = vec![0.0f32; d];
+                    for t in 0..valid_len {
+                        let slot_idx = slot_base + t;
+                        let wp = scores[t] * inv * mv[slot_idx * 3 + 2];
+                        let v_off = slot_idx * v_words;
+                        for di in 0..d {
+                            let word = vp[v_off + di / 10];
+                            let idx3 = ((word >> ((di % 10) * 3)) & 7) as usize;
+                            v_acc[di] += wp * TURBO_LLOYD_3BIT[idx3];
+                        }
+                    }
+                    turbo_wht_inplace(&mut v_acc);
+                    out[q_off..q_off + d].copy_from_slice(&v_acc);
+                }
+            }
+            Ok(Tensor::from_raw(
+                RawTensor::from_cpu_arc(Arc::new(out), out_shape),
+                false,
+            ))
+        }
+        (
+            Device::Gpu(ctx),
+            Storage::Gpu(qb),
+            DeviceU32Buf::Gpu(kpb),
+            DeviceU32Buf::Gpu(vpb),
+            DeviceF32Buf::Gpu(mb),
+        ) => {
+            let out_buf = ctx.alloc_f32(b * h_q * d);
+            let params = FlashDecodeTurboQuantParams {
+                b: b as u32,
+                h_q: h_q as u32,
+                h_kv: h_kv as u32,
+                d: d as u32,
+                capacity: capacity as u32,
+                seq_len: seq_len as u32,
+                sink_len: sink_len as u32,
+                stream_win: stream_win as u32,
+                retrieval_mask_bits,
+                d8: d8 as u32,
+                v_words: v_words as u32,
+                scale,
+            };
+            ctx.dispatch(
+                "flash_decode_attn_turboquant",
+                kv_kernels::FLASH_DECODE_ATTN_TURBOQUANT,
+                &[qb, kpb, vpb, mb, &out_buf],
+                &params,
+                ((b * h_q) as u32, 1, 1),
+            );
+            Ok(Tensor::from_raw(
+                RawTensor::from_gpu_buf(out_buf, out_shape, q_raw.device.clone()),
+                false,
+            ))
+        }
+        _ => Err(TensorError::DeviceMismatch(
+            "q".into(),
+            "turboquant_cache".into(),
+        )),
+    }
+}

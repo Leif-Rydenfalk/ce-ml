@@ -346,6 +346,147 @@ pub fn run_duo_probe_bench(
     Ok(())
 }
 
+/// **Fused GPU-Native WGSL `TurboQuant` + `Duo+TurboQuant` Speed, VRAM, PPL & Strict NIAH Benchmark (`ce-lab turbo-gpu`)**:
+/// Zero CPU readback! Compares pure-GPU WGSL `PreallocFlash`, `QuantizedInt8`, `TurboQuant-GPU`,
+/// and Needle-Probed `Duo+TurboQuant-GPU` (33% & 50%) on real pretrained `SmolLM2-135M-Instruct`!
+pub fn run_turbo_gpu_bench(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    valid_path: &Path,
+    device: &Device,
+) -> Result<()> {
+    let vocab = model.config.vocab_size;
+    println!("\n========================================================================================================================");
+    println!("  FUSED GPU-NATIVE WGSL TURBOQUANT (3b+QJL) & DUO+TURBOQUANT BENCHMARK on SmolLM2-135M ({})", device.name());
+    println!("========================================================================================================================");
+
+    let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";
+    let cal_before = "<|im_start|>system\nAnswer concisely from the log.<|im_end|>\n<|im_start|>user\nArchive note: ";
+    let cal_needle = "project beacon code is 4829. ";
+    let cal_after = format!(
+        "{}\nWhat is the project beacon code?<|im_end|>\n<|im_start|>assistant\nThe project beacon code is 4829",
+        cal_filler.repeat(10)
+    );
+    let before_len = tok.encode(cal_before).len();
+    let needle_end = tok.encode(&format!("{cal_before}{cal_needle}")).len();
+    let cal_ids = tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
+    let (mask_33, scores) =
+        no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, before_len..needle_end, 0.333))?;
+    let make_mask = |keep_frac: f32| -> Vec<Vec<bool>> {
+        let mut flat: Vec<(usize, usize, f32)> = Vec::new();
+        for (li, row) in scores.iter().enumerate() {
+            for (hkv, &sc) in row.iter().enumerate() {
+                flat.push((li, hkv, sc));
+            }
+        }
+        flat.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let n_keep = ((flat.len() as f32 * keep_frac).round() as usize).clamp(1, flat.len());
+        let mut m = vec![vec![false; model.config.n_kv_heads]; model.blocks.len()];
+        for &(li, hkv, _) in flat.iter().take(n_keep) {
+            m[li][hkv] = true;
+        }
+        m
+    };
+    let mask_50 = make_mask(0.50);
+
+    let text = fs::read_to_string(valid_path)?;
+    let mut tokens = tok.encode(&text[..text.len().min(3500)]);
+    let ctx_len = 256usize;
+    let eval_len = 64usize;
+    tokens.truncate(ctx_len + eval_len + 1);
+
+    let cases: Vec<(&str, Box<dyn Fn() -> SmartKvCache>)> = vec![
+        (
+            "PreallocFlash WGSL (FP32)",
+            Box::new(|| model.new_smart_cache(KvCacheKind::PreallocFlash { capacity: 512 }, 1, device)),
+        ),
+        (
+            "QuantizedInt8 WGSL (4x)",
+            Box::new(|| model.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: 512 }, 1, device)),
+        ),
+        (
+            "TurboQuant-GPU WGSL (3b+QJL)",
+            Box::new(|| {
+                model.new_smart_cache(
+                    KvCacheKind::TurboQuantGpu {
+                        capacity: 512,
+                        sink_len: 4,
+                        stream_win: 60,
+                    },
+                    1,
+                    device,
+                )
+            }),
+        ),
+        (
+            "Duo+TurboQuant-GPU (33%,4+60)",
+            Box::new(|| model.new_duo_turboquant_gpu_cache(512, 4, 60, &mask_33, device)),
+        ),
+        (
+            "Duo+TurboQuant-GPU (50%,4+60)",
+            Box::new(|| model.new_duo_turboquant_gpu_cache(512, 4, 60, &mask_50, device)),
+        ),
+    ];
+
+    println!(
+        "  {:<32} | {:>9} | {:>9} | {:>8} | {:>10} | {:>8} | {:>18}",
+        "GPU WGSL Kernel Strategy", "Unseen PPL", "Delta PPL", "tok/s", "GPU VRAM", "Comp vsF32", "Strict NIAH"
+    );
+    println!("  {}", "-".repeat(114));
+
+    let mut base_ppl = 0.0f64;
+    let mut base_vram = 1.0f64;
+    for (idx, (name, make_cache)) in cases.iter().enumerate() {
+        let (ppl, tps, vram_kb) = no_grad(|| -> Result<(f64, f64, f64)> {
+            let mut cache = make_cache();
+            let _ = model.forward_with_smart_cache(&tokens[..ctx_len], 1, ctx_len, &mut cache)?;
+            device.sync();
+            let t0 = Instant::now();
+            let mut nll = 0.0f64;
+            for i in 0..eval_len {
+                let cur = tokens[ctx_len - 1 + i];
+                let tgt = tokens[ctx_len + i] as usize;
+                let out = model.forward_with_smart_cache(&[cur], 1, 1, &mut cache)?.to_vec()?;
+                nll -= log_softmax_prob(&out[..vocab], tgt);
+            }
+            device.sync();
+            let dt = t0.elapsed().as_secs_f64();
+            Ok((
+                (nll / eval_len as f64).exp(),
+                eval_len as f64 / dt,
+                cache.active_vram_bytes() as f64 / 1024.0,
+            ))
+        })?;
+        if idx == 0 {
+            base_ppl = ppl;
+            base_vram = vram_kb.max(1.0);
+        }
+        let n_e = eval_needle_strict_decode_with_cache(model, tok, || make_cache(), 0.05)?;
+        let n_m = eval_needle_strict_decode_with_cache(model, tok, || make_cache(), 0.50)?;
+        let n_l = eval_needle_strict_decode_with_cache(model, tok, || make_cache(), 0.90)?;
+        let hits = [n_e, n_m, n_l].iter().filter(|&&b| b).count();
+        let niah_s = format!(
+            "{}/3 ({}/{}/{})",
+            hits,
+            if n_e { "Y" } else { "N" },
+            if n_m { "Y" } else { "N" },
+            if n_l { "Y" } else { "N" },
+        );
+        println!(
+            "  {:<32} | {:>9.3} | {:>+9.3} | {:>8.1} | {:>7.1} KB | {:>7.2}x   | {:>18}",
+            name,
+            ppl,
+            ppl - base_ppl,
+            tps,
+            vram_kb,
+            base_vram / vram_kb.max(0.1),
+            niah_s
+        );
+    }
+    println!("========================================================================================================================\n");
+    Ok(())
+}
+
 pub fn run_kv_sota_suite(
     varmap: &VarMap,
     model: &TransformerLM,

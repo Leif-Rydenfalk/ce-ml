@@ -1236,3 +1236,534 @@ fn main(
 }
 "#;
 
+
+/// Fused GPU **Google TurboQuant (WHT + 3-bit Gaussian Lloyd-Max + 1-bit QJL)** + **DuoAttention**
+/// KV cache write kernel (zero CPU readback, ~3.5 bits/val packed directly into GPU VRAM!).
+///
+/// Layout per `(b, h_kv, slot)`:
+/// - `k_packed`: `d/8` `u32` words; each 4-bit nibble stores `(lloyd_3b & 7u) | (qjl_sign_bit << 3u)`.
+/// - `v_packed`: `ceil(d/10)` `u32` words; packs 10 x 3-bit Lloyd-Max indices per `u32`.
+/// - `meta`: 3 `f32`s per slot: `[k_sigma, qjl_res_norm, v_sigma]`.
+///
+/// Supports per-KV-head DuoAttention routing via `retrieval_mask_bits`:
+/// - bit `h_kv == 1`: Retrieval head (full TurboQuant 3b+QJL history up to `capacity`).
+/// - bit `h_kv == 0`: Streaming head (O(1) `sink_len + stream_win` ring buffer in TurboQuant!).
+pub const KV_TURBOQUANT_WRITE: &str = r#"
+struct Params {
+    b: u32,
+    h_kv: u32,
+    t_new: u32,
+    d: u32,
+    capacity: u32,
+    start_pos: u32,
+    sink_len: u32,
+    stream_win: u32,
+    retrieval_mask_bits: u32,
+    d8: u32,
+    v_words: u32,
+    _pad: u32,
+}
+
+@group(0) @binding(0) var<storage, read> src_k: array<f32>;
+@group(0) @binding(1) var<storage, read> src_v: array<f32>;
+@group(0) @binding(2) var<storage, read_write> k_packed: array<u32>;
+@group(0) @binding(3) var<storage, read_write> v_packed: array<u32>;
+@group(0) @binding(4) var<storage, read_write> tq_meta: array<f32>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+var<private> LLOYD: array<f32, 8> = array<f32, 8>(
+    -2.1519457, -1.3439093, -0.7560053, -0.2450942,
+     0.2450942,  0.7560053,  1.3439093,  2.1519457
+);
+
+var<workgroup> sh_a: array<f32, 256>;
+var<workgroup> sh_b: array<f32, 256>;
+var<workgroup> sh_idx: array<u32, 256>;
+var<workgroup> sh_red: array<f32, 64>;
+
+fn rademacher_sign(idx: u32) -> f32 {
+    var x = idx * 0x9E3779B9u + 0x7F4A7C15u;
+    x = (x ^ (x >> 16u)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13u)) * 0xC2B2AE35u;
+    x = x ^ (x >> 16u);
+    return select(-1.0, 1.0, (x & 1u) == 0u);
+}
+
+fn quant_3bit(z: f32) -> u32 {
+    var best_i: u32 = 0u;
+    var best_d: f32 = 1e30;
+    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
+        let dist = abs(z - LLOYD[i]);
+        if (dist < best_d) {
+            best_d = dist;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let row = wid.x;
+    let tid = lid.x;
+    let total_rows = p.b * p.h_kv * p.t_new;
+    if (row >= total_rows) { return; }
+
+    let ti = row % p.t_new;
+    let tmp = row / p.t_new;
+    let hi = tmp % p.h_kv;
+    let bi = tmp / p.h_kv;
+    let logical_pos = p.start_pos + ti;
+    let end_pos = p.start_pos + p.t_new;
+
+    let is_retrieval = ((p.retrieval_mask_bits >> (hi & 31u)) & 1u) != 0u;
+    var slot: u32 = logical_pos;
+    if (!is_retrieval) {
+        let stream_cap = p.sink_len + p.stream_win;
+        if (logical_pos >= p.sink_len && logical_pos + p.stream_win < end_pos) {
+            return;
+        }
+        if (logical_pos >= stream_cap) {
+            slot = p.sink_len + ((logical_pos - p.sink_len) % max(p.stream_win, 1u));
+        }
+    }
+    if (slot >= p.capacity) { return; }
+
+    let src_off = row * p.d;
+    let half_d = p.d / 2u;
+    let inv_sqrt_d = inverseSqrt(f32(p.d));
+
+    // 1. Load K into sh_a and run exact collaborative Sylvester WHT
+    var j = tid;
+    while (j < p.d) {
+        sh_a[j] = src_k[src_off + j];
+        j = j + 64u;
+    }
+    workgroupBarrier();
+
+    var h: u32 = 1u;
+    while (h < p.d) {
+        var pair = tid;
+        while (pair < half_d) {
+            let blk = pair / h;
+            let off = pair % h;
+            let i0 = blk * (h * 2u) + off;
+            let i1 = i0 + h;
+            let x = sh_a[i0];
+            let y = sh_a[i1];
+            sh_a[i0] = x + y;
+            sh_a[i1] = x - y;
+            pair = pair + 64u;
+        }
+        workgroupBarrier();
+        h = h * 2u;
+    }
+
+    var local_sq: f32 = 0.0;
+    j = tid;
+    while (j < p.d) {
+        let v = sh_a[j] * inv_sqrt_d;
+        sh_a[j] = v;
+        local_sq = local_sq + v * v;
+        j = j + 64u;
+    }
+    sh_red[tid] = local_sq;
+    workgroupBarrier();
+    var stride: u32 = 32u;
+    while (stride > 0u) {
+        if (tid < stride) { sh_red[tid] = sh_red[tid] + sh_red[tid + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    let k_sigma = max(sqrt(sh_red[0] / f32(p.d)), 1e-7);
+    workgroupBarrier();
+
+    // 2. 3-bit Lloyd-Max quantize rotated K & compute residual for 1-bit QJL
+    var res_sq: f32 = 0.0;
+    j = tid;
+    while (j < p.d) {
+        let qi = quant_3bit(sh_a[j] / k_sigma);
+        sh_idx[j] = qi;
+        let r = sh_a[j] - LLOYD[qi] * k_sigma;
+        res_sq = res_sq + r * r;
+        sh_b[j] = r * rademacher_sign(j);
+        j = j + 64u;
+    }
+    sh_red[tid] = res_sq;
+    workgroupBarrier();
+    stride = 32u;
+    while (stride > 0u) {
+        if (tid < stride) { sh_red[tid] = sh_red[tid] + sh_red[tid + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    let qjl_res_norm = sqrt(sh_red[0]);
+    workgroupBarrier();
+
+    // 3. WHT of Rademacher-signed residual -> 1-bit QJL sign sketch
+    h = 1u;
+    while (h < p.d) {
+        var pair = tid;
+        while (pair < half_d) {
+            let blk = pair / h;
+            let off = pair % h;
+            let i0 = blk * (h * 2u) + off;
+            let i1 = i0 + h;
+            let x = sh_b[i0];
+            let y = sh_b[i1];
+            sh_b[i0] = x + y;
+            sh_b[i1] = x - y;
+            pair = pair + 64u;
+        }
+        workgroupBarrier();
+        h = h * 2u;
+    }
+
+    let slot_idx = (bi * p.h_kv + hi) * p.capacity + slot;
+    let k_dst = slot_idx * p.d8;
+    var g = tid;
+    while (g < p.d8) {
+        var word: u32 = 0u;
+        for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+            let dim = g * 8u + r;
+            let sgn_bit = select(0u, 8u, sh_b[dim] >= 0.0);
+            let nib = (sh_idx[dim] & 7u) | sgn_bit;
+            word = word | (nib << (r * 4u));
+        }
+        k_packed[k_dst + g] = word;
+        g = g + 64u;
+    }
+    workgroupBarrier();
+
+    // 4. Load V into sh_a, run exact WHT, quantize to 3-bit Lloyd-Max, pack 10 x 3-bit per u32
+    j = tid;
+    while (j < p.d) {
+        sh_a[j] = src_v[src_off + j];
+        j = j + 64u;
+    }
+    workgroupBarrier();
+
+    h = 1u;
+    while (h < p.d) {
+        var pair = tid;
+        while (pair < half_d) {
+            let blk = pair / h;
+            let off = pair % h;
+            let i0 = blk * (h * 2u) + off;
+            let i1 = i0 + h;
+            let x = sh_a[i0];
+            let y = sh_a[i1];
+            sh_a[i0] = x + y;
+            sh_a[i1] = x - y;
+            pair = pair + 64u;
+        }
+        workgroupBarrier();
+        h = h * 2u;
+    }
+
+    var v_sq: f32 = 0.0;
+    j = tid;
+    while (j < p.d) {
+        let v = sh_a[j] * inv_sqrt_d;
+        sh_a[j] = v;
+        v_sq = v_sq + v * v;
+        j = j + 64u;
+    }
+    sh_red[tid] = v_sq;
+    workgroupBarrier();
+    stride = 32u;
+    while (stride > 0u) {
+        if (tid < stride) { sh_red[tid] = sh_red[tid] + sh_red[tid + stride]; }
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+    let v_sigma = max(sqrt(sh_red[0] / f32(p.d)), 1e-7);
+    workgroupBarrier();
+
+    j = tid;
+    while (j < p.d) {
+        sh_idx[j] = quant_3bit(sh_a[j] / v_sigma);
+        j = j + 64u;
+    }
+    workgroupBarrier();
+
+    let v_dst = slot_idx * p.v_words;
+    g = tid;
+    while (g < p.v_words) {
+        var word: u32 = 0u;
+        for (var r: u32 = 0u; r < 10u; r = r + 1u) {
+            let dim = g * 10u + r;
+            if (dim < p.d) {
+                word = word | ((sh_idx[dim] & 7u) << (r * 3u));
+            }
+        }
+        v_packed[v_dst + g] = word;
+        g = g + 64u;
+    }
+
+    if (tid == 0u) {
+        let m_off = slot_idx * 3u;
+        tq_meta[m_off] = k_sigma;
+        tq_meta[m_off + 1u] = qjl_res_norm;
+        tq_meta[m_off + 2u] = v_sigma;
+    }
+}
+"#;
+
+/// Fused GPU **Flash-Decode Attention over Packed TurboQuant (3-bit Lloyd-Max + 1-bit QJL)** + **DuoAttention**!
+/// Zero CPU readback: rotates Q once in shared memory (`sh_q_rot`, `sh_q_qjl`), computes unbiased
+/// 3-bit + 1-bit QJL dot products on-the-fly in registers, accumulates rotated V in shared memory,
+/// and applies inverse WHT ONCE at the end!
+pub const FLASH_DECODE_ATTN_TURBOQUANT: &str = r#"
+struct Params {
+    b: u32,
+    h_q: u32,
+    h_kv: u32,
+    d: u32,
+    capacity: u32,
+    seq_len: u32,
+    sink_len: u32,
+    stream_win: u32,
+    retrieval_mask_bits: u32,
+    d8: u32,
+    v_words: u32,
+    scale: f32,
+}
+
+@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> k_packed: array<u32>;
+@group(0) @binding(2) var<storage, read> v_packed: array<u32>;
+@group(0) @binding(3) var<storage, read> tq_meta: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(5) var<uniform> p: Params;
+
+var<private> LLOYD: array<f32, 8> = array<f32, 8>(
+    -2.1519457, -1.3439093, -0.7560053, -0.2450942,
+     0.2450942,  0.7560053,  1.3439093,  2.1519457
+);
+
+var<workgroup> sh_q_rot: array<f32, 256>;
+var<workgroup> sh_q_qjl: array<f32, 256>;
+var<workgroup> sh_out: array<f32, 256>;
+var<workgroup> sh_scores: array<f32, 64>;
+var<workgroup> sh_red: array<f32, 64>;
+
+fn rademacher_sign(idx: u32) -> f32 {
+    var x = idx * 0x9E3779B9u + 0x7F4A7C15u;
+    x = (x ^ (x >> 16u)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13u)) * 0xC2B2AE35u;
+    x = x ^ (x >> 16u);
+    return select(-1.0, 1.0, (x & 1u) == 0u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let bh = wid.x;
+    let tid = lid.x;
+    if (bh >= p.b * p.h_q) { return; }
+
+    let bi = bh / p.h_q;
+    let hq = bh % p.h_q;
+    let n_rep = p.h_q / p.h_kv;
+    let hkv = hq / n_rep;
+
+    let is_retrieval = ((p.retrieval_mask_bits >> (hkv & 31u)) & 1u) != 0u;
+    let stream_cap = p.sink_len + p.stream_win;
+    let valid_len = select(min(p.seq_len, stream_cap), p.seq_len, is_retrieval);
+
+    let q_off = bh * p.d;
+    let slot_base = (bi * p.h_kv + hkv) * p.capacity;
+    let half_d = p.d / 2u;
+    let inv_sqrt_d = inverseSqrt(f32(p.d));
+    let qjl_factor = 1.2533141373155 / f32(p.d);
+
+    // 1. Load Q into sh_q_rot and zero sh_out
+    var di = tid;
+    while (di < p.d) {
+        sh_q_rot[di] = q_buf[q_off + di];
+        sh_out[di] = 0.0;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    // 2. WHT(q) -> sh_q_rot
+    var h: u32 = 1u;
+    while (h < p.d) {
+        var pair = tid;
+        while (pair < half_d) {
+            let blk = pair / h;
+            let off = pair % h;
+            let i0 = blk * (h * 2u) + off;
+            let i1 = i0 + h;
+            let x = sh_q_rot[i0];
+            let y = sh_q_rot[i1];
+            sh_q_rot[i0] = x + y;
+            sh_q_rot[i1] = x - y;
+            pair = pair + 64u;
+        }
+        workgroupBarrier();
+        h = h * 2u;
+    }
+    di = tid;
+    while (di < p.d) {
+        let v = sh_q_rot[di] * inv_sqrt_d;
+        sh_q_rot[di] = v;
+        sh_q_qjl[di] = v * rademacher_sign(di);
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    // 3. WHT(D_rand * q_rot) -> sh_q_qjl
+    h = 1u;
+    while (h < p.d) {
+        var pair = tid;
+        while (pair < half_d) {
+            let blk = pair / h;
+            let off = pair % h;
+            let i0 = blk * (h * 2u) + off;
+            let i1 = i0 + h;
+            let x = sh_q_qjl[i0];
+            let y = sh_q_qjl[i1];
+            sh_q_qjl[i0] = x + y;
+            sh_q_qjl[i1] = x - y;
+            pair = pair + 64u;
+        }
+        workgroupBarrier();
+        h = h * 2u;
+    }
+    di = tid;
+    while (di < p.d) {
+        sh_q_qjl[di] = sh_q_qjl[di] * inv_sqrt_d;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    var run_max: f32 = -3.4028234e38;
+    var run_sum: f32 = 0.0;
+
+    let num_tiles = (valid_len + 63u) / 64u;
+    for (var tile: u32 = 0u; tile < num_tiles; tile = tile + 1u) {
+        let t_start = tile * 64u;
+        let t = t_start + tid;
+        let tile_len = min(64u, valid_len - t_start);
+
+        var score: f32 = -3.4028234e38;
+        if (t < valid_len) {
+            let slot_idx = slot_base + t;
+            let m_off = slot_idx * 3u;
+            let k_sigma = tq_meta[m_off];
+            let qjl_res_norm = tq_meta[m_off + 1u];
+            let k_off = slot_idx * p.d8;
+
+            var dot_hat: f32 = 0.0;
+            var dot_qjl: f32 = 0.0;
+            for (var g: u32 = 0u; g < p.d8; g = g + 1u) {
+                let word = k_packed[k_off + g];
+                let base_d = g * 8u;
+                for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                    let nib = (word >> (r * 4u)) & 0xFu;
+                    let idx3 = nib & 7u;
+                    let sgn = select(-1.0, 1.0, (nib & 8u) != 0u);
+                    let dim = base_d + r;
+                    dot_hat = dot_hat + sh_q_rot[dim] * LLOYD[idx3];
+                    dot_qjl = dot_qjl + sh_q_qjl[dim] * sgn;
+                }
+            }
+            score = (dot_hat * k_sigma + qjl_factor * qjl_res_norm * dot_qjl) * p.scale;
+        }
+        sh_scores[tid] = score;
+        sh_red[tid] = score;
+        workgroupBarrier();
+
+        var stride: u32 = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = max(sh_red[tid], sh_red[tid + stride]);
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let tile_max = sh_red[0];
+        workgroupBarrier();
+        let new_max = max(run_max, tile_max);
+        let alpha = select(0.0, exp(run_max - new_max), run_sum > 0.0);
+
+        var prob: f32 = 0.0;
+        if (t < valid_len) {
+            prob = exp(sh_scores[tid] - new_max);
+        }
+        sh_scores[tid] = prob;
+        sh_red[tid] = prob;
+        workgroupBarrier();
+
+        stride = 32u;
+        while (stride > 0u) {
+            if (tid < stride) {
+                sh_red[tid] = sh_red[tid] + sh_red[tid + stride];
+            }
+            workgroupBarrier();
+            stride = stride / 2u;
+        }
+        let tile_sum = sh_red[0];
+        run_sum = run_sum * alpha + tile_sum;
+        run_max = new_max;
+        workgroupBarrier();
+
+        // Accumulate rotated V directly in WHT space
+        di = tid;
+        while (di < p.d) {
+            var acc = sh_out[di] * alpha;
+            let w_idx = di / 10u;
+            let bit_sh = (di % 10u) * 3u;
+            for (var k: u32 = 0u; k < tile_len; k = k + 1u) {
+                let slot_idx = slot_base + t_start + k;
+                let v_sigma = tq_meta[slot_idx * 3u + 2u];
+                let word = v_packed[slot_idx * p.v_words + w_idx];
+                let idx3 = (word >> bit_sh) & 7u;
+                acc = acc + sh_scores[k] * v_sigma * LLOYD[idx3];
+            }
+            sh_out[di] = acc;
+            di = di + 64u;
+        }
+        workgroupBarrier();
+    }
+
+    let inv_sum = 1.0 / max(run_sum, 1e-20);
+    di = tid;
+    while (di < p.d) {
+        sh_out[di] = sh_out[di] * inv_sum;
+        di = di + 64u;
+    }
+    workgroupBarrier();
+
+    // 4. Inverse WHT ONCE on accumulated output -> exact unrotated attention output!
+    h = 1u;
+    while (h < p.d) {
+        var pair = tid;
+        while (pair < half_d) {
+            let blk = pair / h;
+            let off = pair % h;
+            let i0 = blk * (h * 2u) + off;
+            let i1 = i0 + h;
+            let x = sh_out[i0];
+            let y = sh_out[i1];
+            sh_out[i0] = x + y;
+            sh_out[i1] = x - y;
+            pair = pair + 64u;
+        }
+        workgroupBarrier();
+        h = h * 2u;
+    }
+    di = tid;
+    while (di < p.d) {
+        out_buf[q_off + di] = sh_out[di] * inv_sqrt_d;
+        di = di + 64u;
+    }
+}
+"#;

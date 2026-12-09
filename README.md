@@ -235,6 +235,9 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 | **`DuoAttention` Needle-Probed top-50% (45/90, 4+60)** | **`12.531`** | **`-0.621`** | **`2,295.0 KB`** | **`6.27×`** | **`3/3` (`Y/Y/Y`)** |
 | **`Duo + TurboQuant` Stacked (33% 3b+QJL, 4+32)** | **`13.196`** | **`+0.044`** | **`2,185.8 KB`** | **`6.59×`** (**`18.2×`** @4K, **`21.5×`** @32K) | **`3/3` (`Y/Y/Y`)** |
 | **`Duo + TurboQuant` Stacked (50% 3b+QJL, 4+32)** | **`13.188`** | **`+0.036`** | **`2,468.7 KB`** | **`5.83×`** (**`12.6×`** @4K) | **`3/3` (`Y/Y/Y`)** |
+| **`TurboQuant-GPU` Fused WGSL (all-token 3b+QJL)** | `14.526` | `+1.374` | **`2,025.0 KB`** | **`7.11×`** (zero readback, `7.8 t/s`) | **`3/3` (`Y/Y/Y`)** |
+| **`Duo + TurboQuant-GPU` Fused WGSL (33%, 4+60)** | **`13.442`** | **`+0.290`** | **`945.0 KB`** | **`15.24×`** (`20.5×` @4K, **`8.8 t/s`**, faster than INT8!) | **`3/3` (`Y/Y/Y`)** |
+| **`Duo + TurboQuant-GPU` Fused WGSL (50%, 4+60)** | `13.729` | `+0.577` | **`1,215.0 KB`** | **`11.85×`** (**`9.9 t/s`**, matches FP32 `10.0 t/s`!) | **`3/3` (`Y/Y/Y`)** |
 
 *(Needle-targeted 1-pass calibration on a separate `"4829"` prompt in `2.97s`—zero overlap with the unseen `"7391"` NIAH test—isolated `SmolLM2-135M`'s real induction heads [`L18.h2=0.990`, `L17.h1=0.990`, `L14.h1=0.987`, `L07.h2=0.965`, `L20.h1=0.950`], flipping DuoAttention from `0/3` → **`3/3` NIAH** at the exact same `1,785 KB` / `8.07×` VRAM budget. Note: scoring by naive total distant filler mass ranked diffuse early-layer heads `L03–L08` and still scored `0/3`, confirming why needle-targeted probing is essential.)*
 
