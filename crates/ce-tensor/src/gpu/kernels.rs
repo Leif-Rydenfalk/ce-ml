@@ -182,8 +182,12 @@ fn tanh_safe(x: f32) -> f32 {
 }
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = (wid.y * num_wg.x + wid.x) * 256u + lid.x;
     if (idx >= p.len) { return; }
     let x = src[idx];
     var y: f32 = x;
@@ -245,8 +249,12 @@ fn tanh_safe(x: f32) -> f32 {
 }
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = (wid.y * num_wg.x + wid.x) * 256u + lid.x;
     if (idx >= p.len) { return; }
     let x = x_buf[idx];
     let dy = dy_buf[idx];
@@ -321,8 +329,12 @@ fn get8(v0: vec4<u32>, v1: vec4<u32>, idx: u32) -> u32 {
 }
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = (wid.y * num_wg.x + wid.x) * 256u + lid.x;
     if (idx >= p.len) { return; }
 
     var rem = idx;
@@ -1208,8 +1220,12 @@ fn get8(v0: vec4<u32>, v1: vec4<u32>, idx: u32) -> u32 {
 }
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+) {
+    let idx = (wid.y * num_wg.x + wid.x) * 256u + lid.x;
     if (idx >= p.len) { return; }
 
     var rem = idx;

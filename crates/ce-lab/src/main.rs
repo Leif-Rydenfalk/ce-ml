@@ -106,9 +106,12 @@ fn main() {
             "basin-bench" => {
                 let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let valid = PathBuf::from(arg_str(rest, "--valid", &default_path("tinystories/valid_4mb.txt")));
-                let (_, model, _) = load_hf_llama_model(&model_dir, 1536, &device)?;
+                let ctx = arg_usize(rest, "--ctx", 1024);
+                let only = arg_str(rest, "--only", "");
+                let only_opt = if only.is_empty() { None } else { Some(only.as_str()) };
+                let (_, model, _) = load_hf_llama_model(&model_dir, ctx + 512, &device)?;
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
-                kv_sota::run_basin_long_ctx_bench(&model, &tok, &valid, &device)
+                kv_sota::run_basin_long_ctx_bench(&model, &tok, &valid, ctx, only_opt, &device)
             }
             "parity-check" => {
                 let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));

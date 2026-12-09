@@ -538,7 +538,11 @@ where
                     .smol_model
                     .new_duo_turboquant_gpu_cache(cap, 4, 32, 32, &models.duo_mask_135m, &state.device)
             } else {
-                models.smol_model.new_smart_cache(kind, 1, &state.device)
+                let mut c = models.smol_model.new_smart_cache(kind, 1, &state.device);
+                if matches!(kind, KvCacheKind::BasinQuest { .. }) {
+                    c.set_basin_quest_stride(4);
+                }
+                c
             }
         };
 
@@ -633,6 +637,9 @@ where
                 state.sparse_chat_escalated.fetch_add(1, Ordering::Relaxed);
                 on_route(&route_name, Some(margin));
                 let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+            if matches!(kind, KvCacheKind::BasinQuest { .. }) {
+                c360.set_basin_quest_stride(4);
+            }
                 let l360 = models.smol360_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c360)?;
                 let last360 = l360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
                 let tok = sampler.sample(&last360[..vocab], &hist);
@@ -650,6 +657,9 @@ where
             route_name = "standalone_360m".into();
             on_route(&route_name, None);
             let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+            if matches!(kind, KvCacheKind::BasinQuest { .. }) {
+                c360.set_basin_quest_stride(4);
+            }
             let l360 = models.smol360_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c360)?;
             let last360 = l360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
             let tok = sampler.sample(&last360[..vocab], &hist);
@@ -1456,6 +1466,9 @@ fn handle_req(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
                         };
                         let lv360_opt = if wake_360 {
                             let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+            if matches!(kind, KvCacheKind::BasinQuest { .. }) {
+                c360.set_basin_quest_stride(4);
+            }
                             Some(models.smol360_model.forward_with_smart_cache(&ids, 1, ids.len(), &mut c360)?.to_vec()?)
                         } else {
                             None

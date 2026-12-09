@@ -10,6 +10,20 @@ fn div_ceil_u32(n: usize, d: u32) -> u32 {
     ((n as u64 + d as u64 - 1) / d as u64) as u32
 }
 
+/// Fold a 1D workgroup count into a WebGPU/Metal/Vulkan-compliant 2D grid (`gx <= 65535`).
+/// Enables 2,048–32,768+ token attention score tensors without hitting the 65,535 1D dispatch cap!
+#[inline]
+fn grid_2d_for_256(len: usize) -> (u32, u32, u32) {
+    let groups = div_ceil_u32(len, 256);
+    if groups <= 65535 {
+        (groups, 1, 1)
+    } else {
+        let gx = 65535u32;
+        let gy = ((groups as u64 + gx as u64 - 1) / gx as u64) as u32;
+        (gx, gy, 1)
+    }
+}
+
 fn pack8(vals: &[usize]) -> ([u32; 4], [u32; 4]) {
     let mut a = [1u32; 4];
     let mut b = [1u32; 4];
@@ -194,7 +208,7 @@ pub fn unary_op(
         kernels::UNARY_OP,
         &[src, &dst],
         &params,
-        (div_ceil_u32(src.len, 256), 1, 1),
+        grid_2d_for_256(src.len),
     );
     dst
 }
@@ -227,7 +241,7 @@ pub fn unary_bwd(
         kernels::UNARY_BWD,
         &[x, dy, &dx],
         &params,
-        (div_ceil_u32(x.len, 256), 1, 1),
+        grid_2d_for_256(x.len),
     );
     dx
 }
@@ -288,7 +302,7 @@ pub fn binary_op(
         kernels::BINARY_OP,
         &[a, b, &out],
         &params,
-        (div_ceil_u32(len, 256), 1, 1),
+        grid_2d_for_256(len),
     );
     Ok((out, out_shape))
 }

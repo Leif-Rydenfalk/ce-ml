@@ -549,6 +549,21 @@ pub fn run_pool_bench(
             "Duo+TurboQuant-GPU (33%,4+32)",
             Box::new(|| model.new_duo_turboquant_gpu_cache(320, 4, 32, 32, &mask_33, device)),
         ),
+        (
+            "BasinKV-GPU WHT-INT4 (s=4)",
+            Box::new(|| {
+                let mut c = model.new_smart_cache(
+                    KvCacheKind::BasinQuest {
+                        vram_budget: 128,
+                        block_size: 16,
+                    },
+                    1,
+                    device,
+                );
+                c.set_basin_quest_stride(4);
+                c
+            }),
+        ),
     ];
 
     // Naive 32-agent unpaged FP32 reference VRAM (for compression ratio column)
@@ -634,16 +649,17 @@ pub fn run_pool_bench(
     Ok(())
 }
 
-/// Strict 1,024-token Needle-in-a-Haystack decode test (separate secret "6194", zero calibration overlap).
+/// Strict long-context Needle-in-a-Haystack decode test (separate secret "6194", zero calibration overlap).
 fn eval_needle_long_ctx(
     model: &TransformerLM,
     tok: &HfBpeTokenizer,
     make_cache: impl Fn() -> SmartKvCache,
     depth_frac: f32,
+    target_ctx: usize,
 ) -> Result<bool> {
     let vocab = model.config.vocab_size;
     let filler = "The coastal observatory logged steady winds and clear visibility over the harbor overnight. ";
-    let n_filler = 52usize; // ~850+ tokens of filler so total haystack is ~900-1000 tokens
+    let n_filler = (target_ctx / 19).max(32); // ~16-18 tok/sentence -> scales cleanly from 1K to 2K+!
     let insert_at = ((n_filler as f32) * depth_frac).round() as usize;
     let mut body = String::new();
     for i in 0..n_filler {
@@ -696,14 +712,16 @@ pub fn run_basin_long_ctx_bench(
     model: &TransformerLM,
     tok: &HfBpeTokenizer,
     valid_path: &Path,
+    prefill_ctx: usize,
+    only_filter: Option<&str>,
     device: &Device,
 ) -> Result<()> {
     let vocab = model.config.vocab_size;
     let text = std::fs::read_to_string(valid_path)?;
     let all_ids = tok.encode(&text);
-    let prefill_len = 1024usize.min(all_ids.len().saturating_sub(64));
+    let prefill_len = prefill_ctx.min(all_ids.len().saturating_sub(64));
     let eval_len = 48usize;
-    let cap = 1280usize;
+    let cap = prefill_len + 256;
 
     // 1-pass needle-targeted DuoAttention calibration (separate code "4829")
     let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";
@@ -727,7 +745,7 @@ pub fn run_basin_long_ctx_bench(
     println!("============================================================================================================================================");
     println!(
         "  {:<32} | {:>7} | {:>7} | {:>7} | {:>10} | {:>7} | {:>10} | {:>8} | {:>16}",
-        "KV Engine", "PPL", "dPPL", "tok/s", "VRAM", "Saved", "RAM Offld", "Hit%", "1K NIAH (E/M/L)"
+        "KV Engine", "PPL", "dPPL", "tok/s", "VRAM", "Saved", "RAM Offld", "Hit%", "NIAH (E/M/L)"
     );
     println!("  {}", "-".repeat(134));
 
@@ -838,6 +856,15 @@ pub fn run_basin_long_ctx_bench(
     let mut base_vram = 1.0f64;
 
     for (idx, (name, make_cache)) in engines.iter().enumerate() {
+        if let Some(f) = only_filter {
+            let nl = name.to_ascii_lowercase();
+            let keep = idx == 0
+                || f.split(',')
+                    .any(|pat| !pat.trim().is_empty() && nl.contains(&pat.trim().to_ascii_lowercase()));
+            if !keep {
+                continue;
+            }
+        }
         let (ppl, tps, vram_kb, ram_kb, hit_pct_str) = no_grad(|| -> Result<(f64, f64, f64, f64, String)> {
             let mut cache = make_cache();
             let mut last = model
@@ -879,9 +906,9 @@ pub fn run_basin_long_ctx_bench(
             base_ppl = ppl;
             base_vram = vram_kb.max(1.0);
         }
-        let n_e = eval_needle_long_ctx(model, tok, || make_cache(), 0.10)?;
-        let n_m = eval_needle_long_ctx(model, tok, || make_cache(), 0.50)?;
-        let n_l = eval_needle_long_ctx(model, tok, || make_cache(), 0.85)?;
+        let n_e = eval_needle_long_ctx(model, tok, || make_cache(), 0.10, prefill_len)?;
+        let n_m = eval_needle_long_ctx(model, tok, || make_cache(), 0.50, prefill_len)?;
+        let n_l = eval_needle_long_ctx(model, tok, || make_cache(), 0.85, prefill_len)?;
         let hits = [n_e, n_m, n_l].iter().filter(|&&b| b).count();
         let niah_s = format!(
             "{}/3 ({}/{}/{})",
