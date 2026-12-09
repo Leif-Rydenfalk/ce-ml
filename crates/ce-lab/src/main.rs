@@ -97,6 +97,12 @@ fn main() {
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 kv_sota::run_turbo_gpu_bench(&model, &tok, &valid, &device)
             }
+            "pool-bench" => {
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
+                let (_, model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
+                let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
+                kv_sota::run_pool_bench(&model, &tok, &device)
+            }
             "parity-check" => {
                 let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let in_json = PathBuf::from(arg_str(rest, "--in", "/tmp/parity_in.json"));

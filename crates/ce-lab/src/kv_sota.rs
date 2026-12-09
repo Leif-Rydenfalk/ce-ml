@@ -15,7 +15,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use ce_nn::{KvCacheKind, SmartKvCache, TransformerLM, VarMap};
+use ce_nn::{AgentKvPool, KvCacheKind, SmartKvCache, TransformerLM, VarMap};
 use ce_tensor::{no_grad, Device, RawTensor, Result, Shape};
 
 use crate::hf_loader::HfBpeTokenizer;
@@ -484,6 +484,155 @@ pub fn run_turbo_gpu_bench(
             niah_s
         );
     }
+    println!("========================================================================================================================\n");
+    Ok(())
+}
+
+/// **Production Multi-Agent `AgentKvPool` Stress Benchmark (`ce-lab pool-bench`)**:
+/// Runs **32 concurrent multi-turn agent sessions** on a strict **4-slot GPU VRAM cap** with:
+/// - Shared 222-token system-prefix DMA forking (`register_prefix` + `fork_session`),
+/// - Automatic LRU GPU↔CPU RAM paging across Turn 1 & Turn 2 (`activate_session`),
+/// - Exact bit-for-bit verification (`max_abs_logit_diff == 0.000000`) against an unpaged GPU baseline!
+pub fn run_pool_bench(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    device: &Device,
+) -> Result<()> {
+    let vocab = model.config.vocab_size;
+    let n_agents = 32usize;
+    let max_gpu_slots = 4usize;
+
+    println!("\n========================================================================================================================");
+    println!("  PRODUCTION MULTI-AGENT `AgentKvPool` BENCH: {n_agents} Concurrent Agents on {max_gpu_slots} GPU Slots ({})", device.name());
+    println!("========================================================================================================================");
+
+    let sys_prompt = "<|im_start|>system\nYou are an autonomous ce-net engineering agent operating across distributed mesh cells. \
+        Always search existing capabilities first via ce-find before writing new services. Every cell exposes typed operations \
+        via its .cell descriptor with schema hash verification, deterministic state persistence in state.store, and zero-copy \
+        message routing over ce-door. Follow strict safety gates: verify every patch with automated tests, never fabricate \
+        benchmark results, keep secrets strictly inside ce-key, and emit concise structured JSON responses when calling tools. \
+        Available tools: ce.find(query), cell.call(name, op, payload), fs.read(path), fs.patch(path, diff), net.verify(suite). \
+        Architecture contract: backend API routes return deterministic JSON/SSE streams; frontend assets remain modular without \
+        inline monoliths; all long-running services bind loopback behind nginx and systemd Restart=always. When auditing a cell, \
+        check Cargo.toml, descriptor schema hash, health endpoint, and test coverage before proposing fixes.<|im_end|>\n<|im_start|>user\n";
+    let mut prefix_ids = tok.encode(sys_prompt);
+    prefix_ids.truncate(256);
+    let p_len = prefix_ids.len();
+
+    // Calibrate DuoAttention top-33% retrieval mask for Duo+TurboQuant-GPU
+    let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";
+    let cal_before = "<|im_start|>system\nAnswer concisely from the log.<|im_end|>\n<|im_start|>user\nArchive note: ";
+    let cal_needle = "project beacon code is 4829. ";
+    let cal_after = format!(
+        "{}\nWhat is the project beacon code?<|im_end|>\n<|im_start|>assistant\nThe project beacon code is 4829",
+        cal_filler.repeat(10)
+    );
+    let before_len = tok.encode(cal_before).len();
+    let needle_end = tok.encode(&format!("{cal_before}{cal_needle}")).len();
+    let cal_ids = tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
+    let (mask_33, _) =
+        no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, before_len..needle_end, 0.333))?;
+
+    let turn1_ids = tok.encode("Check cell health.<|im_end|>\n<|im_start|>assistant\n");
+    let turn2_ids = tok.encode("Next step?");
+
+    let engines: Vec<(&str, Box<dyn Fn() -> SmartKvCache>)> = vec![
+        (
+            "PreallocFlash WGSL (FP32)",
+            Box::new(|| model.new_smart_cache(KvCacheKind::PreallocFlash { capacity: 320 }, 1, device)),
+        ),
+        (
+            "QuantizedInt8 WGSL (4x)",
+            Box::new(|| model.new_smart_cache(KvCacheKind::QuantizedInt8 { capacity: 320 }, 1, device)),
+        ),
+        (
+            "Duo+TurboQuant-GPU (33%,4+32)",
+            Box::new(|| model.new_duo_turboquant_gpu_cache(320, 4, 32, 32, &mask_33, device)),
+        ),
+    ];
+
+    // Naive 32-agent unpaged FP32 reference VRAM (for compression ratio column)
+    let naive_32_fp32_mb = {
+        let total_toks = p_len + turn1_ids.len() + turn2_ids.len();
+        let bytes_per_agent = 2 * model.blocks.len() * model.config.n_kv_heads * total_toks * model.config.head_dim() * 4;
+        (n_agents * bytes_per_agent) as f64 / (1024.0 * 1024.0)
+    };
+
+    println!(
+        "  {:<30} | {:>10} | {:>10} | {:>9} | {:>11} | {:>9} | {:>11}",
+        "Pool Backing Engine", "Peak VRAM", "Peak RAM", "Swaps O/I", "VRAM Saved", "Wall Time", "Max Diff"
+    );
+    println!("  {}", "-".repeat(108));
+
+    for (name, make_cache) in &engines {
+        no_grad(|| -> Result<()> {
+            // 1. Reference unpaged single-agent run for bit-exact verification
+            let mut ref_cache = make_cache();
+            let _ = model.forward_with_smart_cache(&prefix_ids, 1, p_len, &mut ref_cache)?;
+            for &tid in &turn1_ids {
+                let _ = model.forward_with_smart_cache(&[tid], 1, 1, &mut ref_cache)?;
+            }
+            let mut ref_last = Vec::new();
+            for &tid in &turn2_ids {
+                ref_last = model.forward_with_smart_cache(&[tid], 1, 1, &mut ref_cache)?.to_vec()?;
+            }
+            drop(ref_cache);
+
+            // 2. Run 32 concurrent agents on 4 GPU slots via AgentKvPool!
+            device.sync();
+            let t0 = Instant::now();
+            let mut pool = AgentKvPool::new(device.clone(), max_gpu_slots);
+            let mut root = make_cache();
+            let _ = model.forward_with_smart_cache(&prefix_ids, 1, p_len, &mut root)?;
+            pool.register_prefix("ce-net-sys", root);
+
+            // Wave 1: All 32 agents fork shared prefix + run Turn 1 (triggers 28 automatic LRU swap-outs to CPU RAM!)
+            for i in 0..n_agents {
+                let sid = format!("agent-{i:02}");
+                pool.fork_session("ce-net-sys", sid.clone())?;
+                let c = pool.activate_session(&sid)?;
+                for &tid in &turn1_ids {
+                    let _ = model.forward_with_smart_cache(&[tid], 1, 1, c)?;
+                }
+            }
+
+            // Wave 2: Wake agent-00, agent-15, agent-20, agent-31 from CPU RAM and verify Turn 2 bit-exactness!
+            let mut max_err = 0.0f32;
+            for idx in [0usize, 15, 20, 31] {
+                let sid = format!("agent-{idx:02}");
+                let c = pool.activate_session(&sid)?;
+                let mut last = Vec::new();
+                for &tid in &turn2_ids {
+                    last = model.forward_with_smart_cache(&[tid], 1, 1, c)?.to_vec()?;
+                }
+                let err = ref_last[..vocab]
+                    .iter()
+                    .zip(last[..vocab].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                max_err = max_err.max(err);
+            }
+            device.sync();
+            let wall_s = t0.elapsed().as_secs_f64();
+
+            let peak_vram_mb = pool.stats.peak_gpu_vram_bytes as f64 / (1024.0 * 1024.0);
+            let peak_ram_mb = pool.stats.peak_cpu_ram_bytes as f64 / (1024.0 * 1024.0);
+            let saved_x = naive_32_fp32_mb / peak_vram_mb.max(0.01);
+            println!(
+                "  {:<30} | {:>7.2} MB | {:>7.2} MB | {:>4}/{:<4} | {:>9.1}x  | {:>7.2} s | {:>11.6}",
+                name,
+                peak_vram_mb,
+                peak_ram_mb,
+                pool.stats.swap_outs,
+                pool.stats.swap_ins,
+                saved_x,
+                wall_s,
+                max_err
+            );
+            Ok(())
+        })?;
+    }
+    println!("  (Baseline: 32 unpaged FP32 agents without prefix pool/RAM paging = {:.2} MB GPU VRAM)", naive_32_fp32_mb);
     println!("========================================================================================================================\n");
     Ok(())
 }

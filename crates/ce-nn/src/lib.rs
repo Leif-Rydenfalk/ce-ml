@@ -4,6 +4,7 @@
 pub mod attention;
 pub mod ffn;
 pub mod kv_cache;
+pub mod kv_pool;
 pub mod kv_sota_impl;
 pub mod layers;
 pub mod mla;
@@ -17,6 +18,7 @@ pub use ffn::{Ffn, FfnKind, MixtureOfExperts, Mlp, SwiGLU};
 pub use kv_cache::{
     BlockAllocator, KvCacheKind, SmartKvCache, SmartLayerKvCache, SwappedKvSnapshot, SwappedLayerKv,
 };
+pub use kv_pool::{AgentKvPool, PoolTelemetry, SessionResidency};
 pub use layers::{Activation, Dropout, Embedding, LayerNorm, Linear, Norm, NormKind, RmsNorm};
 pub use mla::{
     DeepSeekMlaLM, MlaCacheKind, MlaConfig, MlaKvCache, MlaLayerCache, MlaTransformerBlock,
@@ -393,6 +395,40 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert_eq!(fork_err, 0.0, "TurboQuantGpu fork_prefix+RAM swap must be bit-exact!");
+
+            // 5. Verify AgentKvPool orchestrates 6 concurrent sessions on a 2-slot GPU cap bit-exactly!
+            let mut pool = AgentKvPool::new(dev.clone(), 2);
+            let mut root = model.new_smart_cache(gpu_kind, 1, &dev);
+            let _ = model
+                .forward_with_smart_cache(&prefix, 1, prefix.len(), &mut root)
+                .unwrap();
+            pool.register_prefix("sys", root);
+            for i in 0..6 {
+                let sid = format!("agent-{i}");
+                pool.fork_session("sys", sid.clone()).unwrap();
+                let c = pool.activate_session(&sid).unwrap();
+                let _ = model.forward_with_smart_cache(&[suffix[0]], 1, 1, c).unwrap();
+            }
+            assert_eq!(pool.active_gpu_sessions(), 2);
+            assert_eq!(pool.idle_ram_sessions(), 4);
+            assert!(pool.stats.swap_outs >= 4);
+            // Wake agent-0 back from RAM and verify bit-exact parity with g_ref!
+            let mut pool_last = Vec::new();
+            for &tok in &suffix[1..] {
+                let c = pool.activate_session("agent-0").unwrap();
+                pool_last = model
+                    .forward_with_smart_cache(&[tok], 1, 1, c)
+                    .unwrap()
+                    .to_vec()
+                    .unwrap();
+            }
+            assert!(pool.stats.swap_ins >= 1);
+            let pool_err = g_ref
+                .iter()
+                .zip(pool_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert_eq!(pool_err, 0.0, "AgentKvPool LRU swap roundtrip must be bit-exact!");
         });
     }
 }

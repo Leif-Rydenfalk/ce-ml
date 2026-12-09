@@ -246,6 +246,13 @@ let model = pipe!(custom_swiglu_block, Linear::new(128, 32, vb.pp("head"))?);
 - **KL-Divergence Per-Tensor Sensitivity Sweep (`SmolLM2-135M`, 1:1 FP32 teacher vs group-32 Q4 & Q2 across 8 golden prompts)**:
   - **Most fragile to Q2 (keep higher precision)**: `layers 00-09 attn` (`Q2 D_KL=2.654`, `7/8` flips, `0.186 KL/MB`), `layers 10-19 ffn.down` (`2.412`, `0.169 KL/MB`), `layers 10-19 attn` (`1.762`, `0.124 KL/MB`), and `tok_emb/lm_head` (**most fragile even at Q4**: `Q4 D_KL=0.204`, `4/8` flips).
   - **Safest to crush (`8.8×` lower KL damage per MB)**: `layers 00-09 ffn (gate/up)` (`Q4 D_KL=0.017`, `0/8` flips, `0.021 KL/MB`), `layers 10-19 ffn (gate/up)` (`0.026 KL/MB`), `layers 20-29 ffn (gate/up)` (`0.030 KL/MB`).
+- **Production Multi-Agent `AgentKvPool` (`ce-lab pool-bench`, 32 concurrent multi-turn agents on a 4-slot GPU VRAM cap, 222-tok shared prefix + Turn 1/Turn 2 LRU GPU↔CPU RAM paging, baseline 32 unpaged FP32 agents = `330.47 MB` VRAM)**:
+
+| `AgentKvPool` Backing Engine | Peak GPU VRAM | Peak CPU RAM | Swaps (Out/In) | VRAM Saved vs 32 FP32 | Wall Time | Max Logit Diff |
+|---|---:|---:|---:|---:|---:|---:|
+| `PreallocFlash` WGSL (FP32) | `50.93 MB` | `393.75 MB` | `31 / 3` | `6.5×` | `44.53 s` | **`0.000000`** |
+| `QuantizedInt8` WGSL (4×) | `13.53 MB` | `104.59 MB` | `31 / 3` | `24.4×` | `45.26 s` | **`0.000000`** |
+| **`Duo+TurboQuant-GPU` (`33%, 4+32`)** | **`9.93 MB`** | **`99.67 MB`** | `31 / 3` | **`33.3×`** (`>100×` @4K) | **`38.97 s`** (`-14%` faster!) | **`0.000000`** |
 
 ---
 
