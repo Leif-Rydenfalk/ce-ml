@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 
 const MAX_BUFFERS_PER_BUCKET: usize = 64;
 const MIN_BUCKET_BYTES: u64 = 64;
+const MAX_POOLABLE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TOTAL_POOLED_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PoolStats {
@@ -86,7 +88,13 @@ impl BufferPool {
 
     /// Return a buffer back to its power-of-two size class for reuse.
     pub fn release(&self, buf: wgpu::Buffer, cap: u64) {
+        if cap > MAX_POOLABLE_BUFFER_BYTES {
+            return; // Large weight/embedding slabs drop immediately instead of pinning VRAM.
+        }
         let mut inner = self.inner.lock().unwrap();
+        if inner.pooled_bytes + cap > MAX_TOTAL_POOLED_BYTES {
+            return;
+        }
         let vec = inner.buckets.entry(cap).or_default();
         if vec.len() < MAX_BUFFERS_PER_BUCKET {
             vec.push(buf);

@@ -143,6 +143,7 @@ pub fn load_hf_llama_model(
 
     let varmap = VarMap::new(device.clone());
     let model = TransformerLM::new(t_cfg, varmap.builder())?;
+    device.sync();
 
     let st_path = model_dir.join("model.safetensors");
     let mut file = File::open(&st_path)?;
@@ -199,6 +200,11 @@ pub fn load_hf_llama_model(
         let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
         param.set_data(raw_t)?;
         loaded_count += 1;
+        // Periodically poll/reclaim replaced GPU buffers so Metal/Vulkan staging memory
+        // never balloons across 290+ large weight uploads (critical on 6-8 GB GPUs).
+        if byte_len >= 4 * 1024 * 1024 || loaded_count % 16 == 0 {
+            device.sync();
+        }
     }
 
     if loaded_count < param_map.len() {
@@ -206,6 +212,9 @@ pub fn load_hf_llama_model(
             "safetensors load incomplete: loaded {loaded_count}/{} tensors",
             param_map.len()
         )));
+    }
+    if let Device::Gpu(g) = device {
+        g.clear_pool();
     }
     Ok((varmap, model, hf_cfg))
 }

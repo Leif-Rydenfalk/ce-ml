@@ -172,6 +172,10 @@ impl GpuContext {
             .await
             .map_err(|e| TensorError::Gpu(format!("failed to create GPU device: {e}")))?;
 
+        device.on_uncaptured_error(Arc::new(|err| {
+            eprintln!("[wgpu UNCAPTURED ERROR] {err}");
+        }));
+
         Ok(Arc::new(Self {
             device,
             queue,
@@ -514,7 +518,22 @@ impl GpuContext {
 
     /// Submit all queued compute commands and block until the GPU finishes execution (native).
     pub fn sync(&self) {
-        self.flush();
+        let submitted = {
+            let mut batch = self.batch.lock().unwrap();
+            if let Some(enc) = batch.encoder.take() {
+                batch.dispatches = 0;
+                drop(batch);
+                self.queue.submit(Some(enc.finish()));
+                true
+            } else {
+                false
+            }
+        };
+        if !submitted {
+            // Advance wgpu submission tracker so dropped GPU buffers (e.g. during weight loading)
+            // are reclaimed immediately on Metal/Vulkan even when no compute pass was queued.
+            self.queue.submit(std::iter::empty());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = self.device.poll(wgpu::PollType::Wait {

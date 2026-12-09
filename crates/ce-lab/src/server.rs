@@ -519,7 +519,13 @@ where
         let start = prompt_ids.len().saturating_sub(keep);
         prompt_ids = prompt_ids[start..].to_vec();
     }
-    let cap = (prompt_ids.len() + max_new + 4).min(max_ctx);
+    // Pooled multi-turn sessions (`session_id` present) allocate full `max_ctx` capacity
+    // so Turn-2+ resumption never overflows the Turn-1 KV slab.
+    let cap = if req.session_id.is_some() {
+        max_ctx
+    } else {
+        (prompt_ids.len() + max_new + 4).min(max_ctx)
+    };
     let kind = select_kv_kind(&req.kv_cache, cap);
     let vocab = models.smol_model.config.vocab_size;
     let stop_im_end = models.smol_tok.im_end_id;
