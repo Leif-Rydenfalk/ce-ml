@@ -58,6 +58,10 @@
           <span>KV cache</span>
           <select id="kvSelect">
             <option value="int8" selected>INT8 Quantized (4x smaller)</option>
+            <option value="duo_turboquant">Duo + TurboQuant-GPU (3b+QJL, 18x @4K)</option>
+            <option value="turboquant_gpu">TurboQuant-GPU WGSL (3b+QJL, 4+32)</option>
+            <option value="kivi_q4">KIVI-Q4 Asymmetric (per-ch K / per-tok V)</option>
+            <option value="basin_quest">BasinKV / Quest (CPU INT8 offload)</option>
             <option value="h2o_int8">H2O + Sink INT8</option>
             <option value="prealloc_flash">FP32 Prealloc Flash</option>
             <option value="paged">PagedAttention (block=16)</option>

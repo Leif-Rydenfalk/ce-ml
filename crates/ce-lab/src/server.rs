@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ce_infer::{NucleusSampler, Sampler, SamplingConfig};
-use ce_nn::{KvCacheKind, TransformerLM, VarMap};
+use ce_nn::{AgentKvPool, KvCacheKind, TransformerLM, VarMap};
 use ce_tensor::{no_grad, Device, Result, Rng};
 use ce_train::{clip_grad_norm, AdamW, AdamWConfig, Optimizer};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ struct ChatReq {
     max_tokens: usize,
     #[serde(default = "def_mode")]
     mode: String,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 fn def_temp() -> f32 { 0.2 }
@@ -111,6 +113,7 @@ pub struct LoadedModels {
     pub smol_vm: VarMap,
     pub smol_model: TransformerLM,
     pub smol_tok: HfBpeTokenizer,
+    pub duo_mask_135m: Vec<Vec<bool>>,
 }
 
 pub struct AwakeEngine {
@@ -232,6 +235,7 @@ pub struct AppState {
     pub awake: RwLock<Option<Arc<Mutex<AwakeEngine>>>>,
     pub plato_report_cache: RwLock<Option<PlatosKeyReport>>,
     pub awake_status_cache: RwLock<Option<AwakeTttStatus>>,
+    pub kv_pool: Mutex<AgentKvPool>,
     pub gpu_lock: Mutex<()>,
     pub requests_served: AtomicUsize,
     pub tokens_generated: AtomicUsize,
@@ -356,6 +360,20 @@ fn select_kv_kind(kv_name: &str, cap: usize) -> KvCacheKind {
             sink_len: 4,
             heavy_len: (cap / 2).max(32),
             recent_len: (cap / 2).saturating_sub(4).max(32),
+        },
+        "turboquant" | "turboquant_gpu" | "duo_turboquant" => KvCacheKind::TurboQuantGpu {
+            capacity: cap,
+            sink_len: 4,
+            stream_win: 32,
+            recent_fp_len: 32,
+        },
+        "kivi_q4" => KvCacheKind::KiviQ4 {
+            sink_len: 4,
+            recent_len: 32,
+        },
+        "basin_quest" => KvCacheKind::BasinQuest {
+            vram_budget: 128,
+            block_size: 16,
         },
         _ => KvCacheKind::PreallocFlash { capacity: cap },
     }
@@ -511,8 +529,17 @@ where
 
     let (generated, vram_bytes) = no_grad(|| -> Result<(Vec<u32>, usize)> {
         let mut hist = prompt_ids.clone();
+        let make_135_cache = || {
+            if req.kv_cache == "duo_turboquant" && !models.duo_mask_135m.is_empty() {
+                models
+                    .smol_model
+                    .new_duo_turboquant_gpu_cache(cap, 4, 32, 32, &models.duo_mask_135m, &state.device)
+            } else {
+                models.smol_model.new_smart_cache(kind, 1, &state.device)
+            }
+        };
         let (use_360, mut cache, mut next_tok) = if req.mode == "brain" || req.mode == "moe" {
-            let mut c135 = models.smol_model.new_smart_cache(kind, 1, &state.device);
+            let mut c135 = make_135_cache();
             let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
             let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
             let (margin, _, _, _) = logit_stats(&last135[..vocab]);
@@ -538,7 +565,7 @@ where
         } else if req.mode == "smollm2" {
             route_name = "standalone_135m".into();
             on_route(&route_name, None);
-            let mut c135 = models.smol_model.new_smart_cache(kind, 1, &state.device);
+            let mut c135 = make_135_cache();
             let l135 = models.smol_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c135)?;
             let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
             let tok = sampler.sample(&last135[..vocab], &hist);
@@ -584,7 +611,21 @@ where
             next_tok = sampler.sample(&step_logits[..vocab], &hist);
         }
         state.device.sync();
-        Ok((out, cache.active_vram_bytes()))
+        let active_bytes = cache.active_vram_bytes();
+        // Persist session in AgentKvPool (with automatic LRU GPU<->CPU RAM paging!) when session_id is supplied
+        if let Some(ref sid) = req.session_id {
+            if matches!(
+                cache.kind,
+                KvCacheKind::PreallocFlash { .. }
+                    | KvCacheKind::QuantizedInt8 { .. }
+                    | KvCacheKind::TurboQuantGpu { .. }
+            ) {
+                if let Ok(mut pool) = state.kv_pool.lock() {
+                    let _ = pool.insert_session(sid.clone(), cache);
+                }
+            }
+        }
+        Ok((out, active_bytes))
     })?;
 
     let total_ms = t0.elapsed().as_millis() as u64;
@@ -674,7 +715,7 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
     };
 
     let state = Arc::new(AppState {
-        device,
+        device: device.clone(),
         web_dir: web_dir.clone(),
         started_at: Instant::now(),
         boot: RwLock::new(BootStatus {
@@ -691,6 +732,7 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
         awake: RwLock::new(None),
         plato_report_cache: RwLock::new(None),
         awake_status_cache: RwLock::new(None),
+        kv_pool: Mutex::new(AgentKvPool::new(device.clone(), 4)),
         gpu_lock: Mutex::new(()),
         requests_served: AtomicUsize::new(0),
         tokens_generated: AtomicUsize::new(0),
@@ -732,8 +774,24 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                     println!("[Boot 1/3] Loading SmolLM2-135M-Instruct from {}...", model_dir.display());
                     let (smol_vm, smol_model, _) = load_hf_llama_model(&model_dir, 512, &st.device)?;
                     let smol_tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
+                    // 1-pass needle-targeted DuoAttention retrieval-head calibration (top-33%)
+                    let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";
+                    let cal_before = "<|im_start|>system\nAnswer concisely from the log.<|im_end|>\n<|im_start|>user\nArchive note: ";
+                    let cal_needle = "project beacon code is 4829. ";
+                    let cal_after = format!(
+                        "{}\nWhat is the project beacon code?<|im_end|>\n<|im_start|>assistant\nThe project beacon code is 4829",
+                        cal_filler.repeat(10)
+                    );
+                    let b_len = smol_tok.encode(cal_before).len();
+                    let n_end = smol_tok.encode(&format!("{cal_before}{cal_needle}")).len();
+                    let cal_ids = smol_tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
+                    let duo_mask_135m = no_grad(|| {
+                        smol_model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.333)
+                    })
+                    .map(|(m, _)| m)
+                    .unwrap_or_default();
                     println!(
-                        "[Boot 1/3] Models live ({:.1}M + {:.1}M params) in {:.1}s — chat is now ready!",
+                        "[Boot 1/3] Models live ({:.1}M + {:.1}M params, DuoAttn calibrated) in {:.1}s — chat is now ready!",
                         smol360_vm.num_params() as f64 / 1e6,
                         smol_vm.num_params() as f64 / 1e6,
                         t0.elapsed().as_secs_f32()
@@ -744,6 +802,7 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                         smol_vm,
                         smol_model,
                         smol_tok,
+                        duo_mask_135m,
                     })
                 };
 
@@ -947,6 +1006,29 @@ fn handle_req(stream: &mut TcpStream, state: &AppState) -> std::io::Result<()> {
             } else {
                 send_resp(stream, "202 Accepted", "application/json", b"{\"status\":\"initializing\"}")
             }
+        }
+        ("GET", "/api/pool/stats") => {
+            let pool = state.kv_pool.lock().unwrap();
+            let duo_ready = state
+                .models
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|m| !m.duo_mask_135m.is_empty()))
+                .unwrap_or(false);
+            let v = serde_json::json!({
+                "active_gpu_sessions": pool.active_gpu_sessions(),
+                "idle_ram_sessions": pool.idle_ram_sessions(),
+                "gpu_vram_bytes": pool.total_gpu_vram_bytes(),
+                "cpu_ram_bytes": pool.total_cpu_ram_bytes(),
+                "prefix_hits": pool.stats.prefix_hits,
+                "swap_outs": pool.stats.swap_outs,
+                "swap_ins": pool.stats.swap_ins,
+                "peak_gpu_sessions": pool.stats.peak_gpu_sessions,
+                "peak_gpu_vram_bytes": pool.stats.peak_gpu_vram_bytes,
+                "peak_cpu_ram_bytes": pool.stats.peak_cpu_ram_bytes,
+                "duo_calibrated": duo_ready,
+            });
+            send_resp(stream, "200 OK", "application/json", &serde_json::to_vec(&v).unwrap())
         }
         ("POST", "/api/awake/step") => {
             let awake_opt = state.awake.read().unwrap().clone();
