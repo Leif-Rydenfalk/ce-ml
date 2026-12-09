@@ -525,6 +525,27 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
             assert_eq!(k_err, 0.0, "KiviQ4Gpu fork+swap roundtrip must be bit-exact!");
+            // Verify Duo+KIVI-Q4-GPU (50% retrieval / 50% streaming) fork+swap is bit-exact too!
+            let duo_kivi_masks = vec![vec![true, false]; model.config.n_layers];
+            let mut dk_ref = model.new_duo_kivi_q4_gpu_cache(64, 4, 8, 8, &duo_kivi_masks, &dev);
+            let _ = model.forward_with_smart_cache(&prefix, 1, prefix.len(), &mut dk_ref).unwrap();
+            let mut dk_pool = AgentKvPool::new(dev.clone(), 1);
+            dk_pool.register_prefix("duo-kivi-sys", dk_ref.fork_prefix(&dev).unwrap());
+            let mut dk_fork = dk_pool.clone_prefix("duo-kivi-sys").unwrap().unwrap();
+            let mut dk_ref_last = Vec::new();
+            let mut dk_fork_last = Vec::new();
+            for &tok in &suffix {
+                dk_ref_last = model.forward_with_smart_cache(&[tok], 1, 1, &mut dk_ref).unwrap().to_vec().unwrap();
+                dk_pool.insert_session("dk1", dk_fork).unwrap();
+                let dk2_c = dk_pool.clone_prefix("duo-kivi-sys").unwrap().unwrap();
+                dk_pool.insert_session("dk2", dk2_c).unwrap();
+                dk_fork = dk_pool.take_session("dk1").unwrap().unwrap();
+                dk_fork_last = model.forward_with_smart_cache(&[tok], 1, 1, &mut dk_fork).unwrap().to_vec().unwrap();
+            }
+            let dk_err = dk_ref_last.iter().zip(dk_fork_last.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(dk_ref_last.iter().all(|x| x.is_finite()), "Duo+KiviQ4Gpu produced NaN");
+            assert!(dk_ref.active_vram_bytes() < k_ref.active_vram_bytes(), "Duo+KiviQ4Gpu must use less active VRAM than full KiviQ4Gpu");
+            assert_eq!(dk_err, 0.0, "Duo+KiviQ4Gpu fork+swap roundtrip must be bit-exact!");
         });
     }
 }

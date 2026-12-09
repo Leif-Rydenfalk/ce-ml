@@ -370,7 +370,7 @@ fn select_kv_kind(kv_name: &str, cap: usize) -> KvCacheKind {
             stream_win: 32,
             recent_fp_len: 32,
         },
-        "kivi_q4" => KvCacheKind::KiviQ4Gpu {
+        "kivi_q4" | "duo_kivi_q4" => KvCacheKind::KiviQ4Gpu {
             capacity: cap,
             sink_len: 4,
             group_size: 32,
@@ -540,7 +540,11 @@ where
     let (generated, vram_bytes) = no_grad(|| -> Result<(Vec<u32>, usize)> {
         let mut hist = prompt_ids.clone();
         let make_135_cache = || {
-            if req.kv_cache == "duo_turboquant" && !models.duo_mask_135m.is_empty() {
+            if req.kv_cache == "duo_kivi_q4" && !models.duo_mask_135m.is_empty() {
+                models
+                    .smol_model
+                    .new_duo_kivi_q4_gpu_cache(cap, 4, 32, 64, &models.duo_mask_135m, &state.device)
+            } else if req.kv_cache == "duo_turboquant" && !models.duo_mask_135m.is_empty() {
                 models
                     .smol_model
                     .new_duo_turboquant_gpu_cache(cap, 4, 32, 32, &models.duo_mask_135m, &state.device)
@@ -594,15 +598,15 @@ where
             let tok = sampler.sample(&last[..vocab], &hist);
             (prev_360, c, tok)
         } else if req.mode == "smollm2"
-            && (req.kv_cache == "duo_turboquant" || req.kv_cache == "kivi_q4")
+            && (req.kv_cache == "duo_turboquant" || req.kv_cache == "kivi_q4" || req.kv_cache == "duo_kivi_q4")
             && !models.default_sys_prefix_ids.is_empty()
             && prompt_ids.len() > models.default_sys_prefix_ids.len()
             && prompt_ids.starts_with(&models.default_sys_prefix_ids)
         {
-            let (prefix_key, fork_route) = if req.kv_cache == "kivi_q4" {
-                ("default-sys-kivi", "prefix_fork_135m_kivi_q4")
-            } else {
-                ("default-sys-duo", "prefix_fork_135m_duo_tq")
+            let (prefix_key, fork_route) = match req.kv_cache.as_str() {
+                "duo_kivi_q4" => ("default-sys-duo-kivi", "prefix_fork_135m_duo_kivi"),
+                "kivi_q4" => ("default-sys-kivi", "prefix_fork_135m_kivi_q4"),
+                _ => ("default-sys-duo", "prefix_fork_135m_duo_tq"),
             };
             let forked_opt = state
                 .kv_pool
@@ -667,6 +671,34 @@ where
             let last135 = l135.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
             let tok = sampler.sample(&last135[..vocab], &hist);
             (false, c135, tok)
+        } else if req.kv_cache == "kivi_q4"
+            && !models.default_sys_prefix_ids.is_empty()
+            && prompt_ids.len() > models.default_sys_prefix_ids.len()
+            && prompt_ids.starts_with(&models.default_sys_prefix_ids)
+        {
+            let forked_opt = state
+                .kv_pool
+                .lock()
+                .ok()
+                .and_then(|mut p| p.clone_prefix("default-sys-360-kivi").ok().flatten());
+            if let Some(mut c360) = forked_opt {
+                route_name = "prefix_fork_360m_kivi_q4".into();
+                on_route(&route_name, None);
+                let suffix = &prompt_ids[models.default_sys_prefix_ids.len()..];
+                let last = models
+                    .smol360_model
+                    .forward_with_smart_cache_last(suffix, 1, suffix.len(), &mut c360)?
+                    .to_vec()?;
+                let tok = sampler.sample(&last[..vocab], &hist);
+                (true, c360, tok)
+            } else {
+                route_name = "standalone_360m".into();
+                on_route(&route_name, None);
+                let mut c360 = models.smol360_model.new_smart_cache(kind, 1, &state.device);
+                let last360 = models.smol360_model.forward_with_smart_cache_last(&prompt_ids, 1, prompt_ids.len(), &mut c360)?.to_vec()?;
+                let tok = sampler.sample(&last360[..vocab], &hist);
+                (true, c360, tok)
+            }
         } else {
             route_name = "standalone_360m".into();
             on_route(&route_name, None);
@@ -674,8 +706,7 @@ where
             if matches!(kind, KvCacheKind::BasinQuest { .. }) {
                 c360.set_basin_quest_stride(4);
             }
-            let l360 = models.smol360_model.forward_with_smart_cache(&prompt_ids, 1, prompt_ids.len(), &mut c360)?;
-            let last360 = l360.slice(1, prompt_ids.len() - 1, 1)?.to_vec()?;
+            let last360 = models.smol360_model.forward_with_smart_cache_last(&prompt_ids, 1, prompt_ids.len(), &mut c360)?.to_vec()?;
             let tok = sampler.sample(&last360[..vocab], &hist);
             (true, c360, tok)
         };
@@ -946,6 +977,55 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                         {
                             if let Ok(mut pool) = st.kv_pool.lock() {
                                 pool.register_prefix("default-sys-kivi", kivi_root);
+                            }
+                        }
+                    }
+                    if !duo_mask_135m.is_empty() && !default_sys_prefix_ids.is_empty() {
+                        let mut dk_root = smol_model.new_duo_kivi_q4_gpu_cache(
+                            512,
+                            4,
+                            32,
+                            64,
+                            &duo_mask_135m,
+                            &st.device,
+                        );
+                        if no_grad(|| {
+                            smol_model.forward_with_smart_cache_last(
+                                &default_sys_prefix_ids,
+                                1,
+                                default_sys_prefix_ids.len(),
+                                &mut dk_root,
+                            )
+                        })
+                        .is_ok()
+                        {
+                            if let Ok(mut pool) = st.kv_pool.lock() {
+                                pool.register_prefix("default-sys-duo-kivi", dk_root);
+                            }
+                        }
+                    }
+                    if !default_sys_prefix_ids.is_empty() {
+                        let mut kivi360_root = smol360_model.new_smart_cache(
+                            KvCacheKind::KiviQ4Gpu {
+                                capacity: 512,
+                                sink_len: 4,
+                                group_size: 32,
+                            },
+                            1,
+                            &st.device,
+                        );
+                        if no_grad(|| {
+                            smol360_model.forward_with_smart_cache_last(
+                                &default_sys_prefix_ids,
+                                1,
+                                default_sys_prefix_ids.len(),
+                                &mut kivi360_root,
+                            )
+                        })
+                        .is_ok()
+                        {
+                            if let Ok(mut pool) = st.kv_pool.lock() {
+                                pool.register_prefix("default-sys-360-kivi", kivi360_root);
                             }
                         }
                     }

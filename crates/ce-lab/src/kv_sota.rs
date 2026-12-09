@@ -140,7 +140,7 @@ where
     no_grad(|| {
         let mut cache = make_cache();
         // 1. Prefill haystack only
-        let _ = model.forward_with_smart_cache(&hay_ids, 1, hay_ids.len(), &mut cache)?;
+        let _ = model.forward_with_smart_cache_last(&hay_ids, 1, hay_ids.len(), &mut cache)?;
         // 2. Feed question tokens 1-by-1 through decode_attend so cache compression/eviction is truly tested!
         let mut last_logits = Vec::new();
         for &tid in &q_ids {
@@ -560,6 +560,10 @@ pub fn run_pool_bench(
             }),
         ),
         (
+            "Duo+KIVI-Q4-GPU (33%, G=32, w=64)",
+            Box::new(|| model.new_duo_kivi_q4_gpu_cache(320, 4, 32, 64, &mask_33, device)),
+        ),
+        (
             "Duo+TurboQuant-GPU (33%,4+32)",
             Box::new(|| model.new_duo_turboquant_gpu_cache(320, 4, 32, 32, &mask_33, device)),
         ),
@@ -812,6 +816,22 @@ pub fn run_basin_long_ctx_bench(
                         &d,
                     )
                 }
+            }),
+        ),
+        (
+            "Duo+KIVI-Q4-GPU (50%, w=128)",
+            Box::new({
+                let d = dev.clone();
+                let m = duo_mask_50.clone();
+                move || model.new_duo_kivi_q4_gpu_cache(cap, 4, 32, 128, &m, &d)
+            }),
+        ),
+        (
+            "Duo+KIVI-Q4-GPU (33%, w=64)",
+            Box::new({
+                let d = dev.clone();
+                let m = duo_mask.clone();
+                move || model.new_duo_kivi_q4_gpu_cache(cap, 4, 32, 64, &m, &d)
             }),
         ),
         (

@@ -258,6 +258,8 @@ pub enum SmartLayerKvCache {
         exact_cap: usize,
         seq_len: usize,
         n_groups: usize,
+        stream_win: usize,
+        retrieval_mask_bits: u32,
         device: Device,
     },
 }
@@ -448,6 +450,8 @@ impl SmartLayerKvCache {
                     exact_cap,
                     seq_len: 0,
                     n_groups: 0,
+                    stream_win: 0,
+                    retrieval_mask_bits: u32::MAX,
                     device: device.clone(),
                 }
             }
@@ -585,17 +589,27 @@ impl SmartLayerKvCache {
                 sink_len,
                 seq_len,
                 n_groups,
+                stream_win,
+                retrieval_mask_bits,
                 ..
             } => {
                 let d8 = d / 8;
-                let n_quant = *n_groups * *group_size;
                 let n_sink = (*seq_len).min(*sink_len);
-                let res_len = seq_len.saturating_sub(*sink_len + n_quant);
+                let res_len = seq_len.saturating_sub(*sink_len + *n_groups * *group_size);
                 let n_exact = n_sink + res_len;
-                let bh = b * h_kv;
-                let q_bytes = bh * n_quant * (d8 * 2 + 2) * 4;
-                let k_meta_bytes = bh * (*n_groups) * 2 * d * 4;
-                let exact_bytes = bh * 2 * n_exact * d * 4;
+                let stream_groups = if *stream_win == 0 {
+                    *n_groups
+                } else {
+                    (*stream_win + *group_size - 1) / *group_size
+                };
+                let mut total_active_groups = 0usize;
+                for h in 0..*h_kv {
+                    let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
+                    total_active_groups += if is_ret { *n_groups } else { (*n_groups).min(stream_groups) };
+                }
+                let q_bytes = b * total_active_groups * *group_size * (d8 * 2 + 2) * 4;
+                let k_meta_bytes = b * total_active_groups * 2 * d * 4;
+                let exact_bytes = b * h_kv * 2 * n_exact * d * 4;
                 q_bytes + k_meta_bytes + exact_bytes
             }
         }
@@ -973,6 +987,7 @@ impl SmartLayerKvCache {
                 seq_len,
                 n_groups,
                 device,
+                ..
             } => {
                 if *seq_len + t_new > *capacity {
                     return Err(TensorError::InvalidArg(format!(
@@ -1178,11 +1193,18 @@ impl SmartLayerKvCache {
                 exact_cap,
                 seq_len,
                 n_groups,
+                stream_win,
+                retrieval_mask_bits,
                 ..
             } => {
                 let n_sink = (*seq_len).min(*sink_len);
                 let res_len = seq_len.saturating_sub(*sink_len + *n_groups * *group_size);
                 let n_exact = n_sink + res_len;
+                let stream_groups = if *stream_win == 0 {
+                    0
+                } else {
+                    (*stream_win + *group_size - 1) / *group_size
+                };
                 kv_ops::flash_decode_attn_kivi_q4(
                     q,
                     k_packed,
@@ -1200,6 +1222,8 @@ impl SmartLayerKvCache {
                     *n_groups,
                     *exact_cap,
                     n_exact,
+                    *retrieval_mask_bits,
+                    stream_groups,
                     scale,
                 )
             }
@@ -1330,6 +1354,8 @@ impl SmartLayerKvCache {
                 exact_cap,
                 seq_len,
                 n_groups,
+                stream_win,
+                retrieval_mask_bits,
                 ..
             } => Ok(Self::KiviQ4Gpu {
                 k_packed: k_packed.clone_device(device)?,
@@ -1347,6 +1373,8 @@ impl SmartLayerKvCache {
                 exact_cap: *exact_cap,
                 seq_len: *seq_len,
                 n_groups: *n_groups,
+                stream_win: *stream_win,
+                retrieval_mask_bits: *retrieval_mask_bits,
                 device: device.clone(),
             }),
             _ => Err(TensorError::InvalidArg(
@@ -1444,6 +1472,8 @@ impl SmartLayerKvCache {
                 exact_cap,
                 seq_len,
                 n_groups,
+                stream_win,
+                retrieval_mask_bits,
                 ..
             } => Ok(SwappedLayerKv::KiviQ4Gpu {
                 k_packed: k_packed.to_host_vec(device)?,
@@ -1461,6 +1491,8 @@ impl SmartLayerKvCache {
                 exact_cap: *exact_cap,
                 seq_len: *seq_len,
                 n_groups: *n_groups,
+                stream_win: *stream_win,
+                retrieval_mask_bits: *retrieval_mask_bits,
             }),
             _ => Err(TensorError::InvalidArg(
                 "swap_out_to_ram supports PreallocFlash, QuantizedInt8, TurboQuantGpu, and BasinQuest caches".into(),
@@ -1557,6 +1589,8 @@ impl SmartLayerKvCache {
                 exact_cap,
                 seq_len,
                 n_groups,
+                stream_win,
+                retrieval_mask_bits,
             } => Ok(Self::KiviQ4Gpu {
                 k_packed: DeviceU32Buf::from_slice(k_packed, device),
                 v_packed: DeviceU32Buf::from_slice(v_packed, device),
@@ -1573,6 +1607,8 @@ impl SmartLayerKvCache {
                 exact_cap: *exact_cap,
                 seq_len: *seq_len,
                 n_groups: *n_groups,
+                stream_win: *stream_win,
+                retrieval_mask_bits: *retrieval_mask_bits,
                 device: device.clone(),
             }),
         }
@@ -1635,6 +1671,8 @@ pub enum SwappedLayerKv {
         exact_cap: usize,
         seq_len: usize,
         n_groups: usize,
+        stream_win: usize,
+        retrieval_mask_bits: u32,
     },
 }
 
@@ -1819,6 +1857,65 @@ impl SmartKvCache {
                 sink_len,
                 stream_win,
                 recent_fp_len,
+            },
+            layers,
+        }
+    }
+
+    /// Build a fused GPU-native **DuoAttention + KIVI-Q4-GPU** cache with per-layer probed retrieval masks:
+    /// Retrieval heads attend over all KIVI-Q4 quantized groups + exact sinks/residual;
+    /// Streaming heads attend only over exact sinks/residual + last `stream_win` quantized tokens (`O(1)`).
+    pub fn new_duo_kivi_q4_gpu(
+        capacity: usize,
+        sink_len: usize,
+        group_size: usize,
+        stream_win: usize,
+        retrieval_masks: &[Vec<bool>],
+        head_dim: usize,
+        device: &Device,
+    ) -> Self {
+        let h_kv = retrieval_masks.first().map(|m| m.len()).unwrap_or(1);
+        let gs = group_size.clamp(8, 64);
+        let d8 = head_dim / 8;
+        let max_groups = ((capacity.saturating_sub(sink_len) + gs - 1) / gs).max(1);
+        let exact_cap = (sink_len + gs).max(1);
+        let slots = h_kv * capacity;
+        let layers = retrieval_masks
+            .iter()
+            .map(|mask| {
+                let mut bits = 0u32;
+                for (h, &is_ret) in mask.iter().enumerate() {
+                    if is_ret && h < 32 {
+                        bits |= 1u32 << h;
+                    }
+                }
+                SmartLayerKvCache::KiviQ4Gpu {
+                    k_packed: DeviceU32Buf::zeros(slots * d8, device),
+                    v_packed: DeviceU32Buf::zeros(slots * d8, device),
+                    k_grp_meta: DeviceF32Buf::zeros(h_kv * max_groups * 2 * head_dim, device),
+                    v_tok_meta: DeviceF32Buf::zeros(slots * 2, device),
+                    exact_kv: DeviceF32Buf::zeros(h_kv * 2 * exact_cap * head_dim, device),
+                    b: 1,
+                    h_kv,
+                    d: head_dim,
+                    capacity,
+                    max_groups,
+                    group_size: gs,
+                    sink_len,
+                    exact_cap,
+                    seq_len: 0,
+                    n_groups: 0,
+                    stream_win,
+                    retrieval_mask_bits: bits,
+                    device: device.clone(),
+                }
+            })
+            .collect();
+        Self {
+            kind: KvCacheKind::KiviQ4Gpu {
+                capacity,
+                sink_len,
+                group_size: gs,
             },
             layers,
         }

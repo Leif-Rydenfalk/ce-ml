@@ -2535,6 +2535,10 @@ struct Params {
     exact_cap: u32,
     n_exact: u32,
     scale: f32,
+    retrieval_mask_bits: u32,
+    stream_groups: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> q_buf: array<f32>;
@@ -2647,8 +2651,15 @@ fn main(
     }
 
     // 2. Pass 2: KIVI-Q4 Quantized Groups (1 group <= 64 tokens per tile!)
+    // DuoAttention head routing: retrieval heads scan 0..n_groups; streaming heads scan only last stream_groups.
     let slot_base = bh_kv * p.capacity;
-    for (var grp: u32 = 0u; grp < p.n_groups; grp = grp + 1u) {
+    let is_retrieval = ((p.retrieval_mask_bits >> (hkv & 31u)) & 1u) != 0u;
+    let g_start = select(
+        select(0u, p.n_groups - p.stream_groups, p.n_groups > p.stream_groups),
+        0u,
+        is_retrieval || p.stream_groups == 0u
+    );
+    for (var grp: u32 = g_start; grp < p.n_groups; grp = grp + 1u) {
         let m_base = ((bh_kv * p.max_groups + grp) * 2u) * p.d;
         var local_qmin: f32 = 0.0;
         di = tid;

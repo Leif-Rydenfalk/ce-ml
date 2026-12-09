@@ -344,6 +344,27 @@ impl TransformerLM {
         )
     }
 
+    /// Build a fused GPU-native **DuoAttention + KIVI-Q4-GPU** cache with per-layer probed retrieval masks.
+    pub fn new_duo_kivi_q4_gpu_cache(
+        &self,
+        capacity: usize,
+        sink_len: usize,
+        group_size: usize,
+        stream_win: usize,
+        retrieval_masks: &[Vec<bool>],
+        device: &ce_tensor::Device,
+    ) -> crate::kv_cache::SmartKvCache {
+        crate::kv_cache::SmartKvCache::new_duo_kivi_q4_gpu(
+            capacity,
+            sink_len,
+            group_size,
+            stream_win,
+            retrieval_masks,
+            self.config.head_dim(),
+            device,
+        )
+    }
+
     /// **DuoAttention Retrieval-Head Calibration Probe (zero retraining!)**:
     /// Runs ONE single forward pass on `probe_tokens` and scores every `(layer, h_kv)` head by its
     /// peak attention mass placed on the calibration target span `target_span` (e.g. a distant code

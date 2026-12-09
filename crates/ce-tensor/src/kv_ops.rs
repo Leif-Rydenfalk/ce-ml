@@ -2171,6 +2171,10 @@ struct FlashDecodeKiviQ4Params {
     exact_cap: u32,
     n_exact: u32,
     scale: f32,
+    retrieval_mask_bits: u32,
+    stream_groups: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2191,6 +2195,8 @@ pub fn flash_decode_attn_kivi_q4(
     n_groups: usize,
     exact_cap: usize,
     n_exact: usize,
+    retrieval_mask_bits: u32,
+    stream_groups: usize,
     scale: f32,
 ) -> Result<Tensor> {
     let d8 = d / 8;
@@ -2238,7 +2244,13 @@ pub fn flash_decode_attn_kivi_q4(
                         scores.push(s);
                         if s > m { m = s; }
                     }
-                    for grp in 0..n_groups {
+                    let is_ret = ((retrieval_mask_bits >> (hkv & 31)) & 1) != 0;
+                    let g_start = if is_ret || stream_groups == 0 || n_groups <= stream_groups {
+                        0
+                    } else {
+                        n_groups - stream_groups
+                    };
+                    for grp in g_start..n_groups {
                         let m_base = ((bh_kv * max_groups + grp) * 2) * d;
                         let q_kmin: f32 = (0..d).map(|j| q_row[j] * km[m_base + j]).sum();
                         let t0 = grp * group_size;
@@ -2272,7 +2284,7 @@ pub fn flash_decode_attn_kivi_q4(
                         let vs = &ekv[ev_base + t * d..ev_base + (t + 1) * d];
                         for j in 0..d { o_row[j] += w * vs[j]; }
                     }
-                    for t in 0..n_quant {
+                    for t in (g_start * group_size)..n_quant {
                         let w = scores[idx] * inv;
                         idx += 1;
                         let slot = slot_base + t;
@@ -2317,6 +2329,10 @@ pub fn flash_decode_attn_kivi_q4(
                 exact_cap: exact_cap as u32,
                 n_exact: n_exact as u32,
                 scale,
+                retrieval_mask_bits,
+                stream_groups: stream_groups as u32,
+                _pad0: 0,
+                _pad1: 0,
             };
             ctx.dispatch(
                 "flash_decode_attn_kivi_q4",
