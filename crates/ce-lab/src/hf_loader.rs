@@ -122,6 +122,9 @@ fn map_hf_name_to_ceml(hf_name: &str) -> Option<String> {
         "self_attn.q_proj.weight" => format!("blocks.{idx}.attn.q_proj.weight"),
         "self_attn.k_proj.weight" => format!("blocks.{idx}.attn.k_proj.weight"),
         "self_attn.v_proj.weight" => format!("blocks.{idx}.attn.v_proj.weight"),
+        "self_attn.q_proj.bias" => format!("blocks.{idx}.attn.q_proj.bias"),
+        "self_attn.k_proj.bias" => format!("blocks.{idx}.attn.k_proj.bias"),
+        "self_attn.v_proj.bias" => format!("blocks.{idx}.attn.v_proj.bias"),
         "self_attn.o_proj.weight" => format!("blocks.{idx}.attn.o_proj.weight"),
         "mlp.gate_proj.weight" => format!("blocks.{idx}.ffn.gate_proj.weight"),
         "mlp.up_proj.weight" => format!("blocks.{idx}.ffn.up_proj.weight"),
@@ -142,7 +145,7 @@ pub fn load_hf_llama_model(
     let t_cfg = hf_cfg.to_transformer_config(max_seq_len);
 
     let varmap = VarMap::new_for_load(device.clone());
-    let model = TransformerLM::new(t_cfg, varmap.builder())?;
+    let mut model = TransformerLM::new(t_cfg, varmap.builder())?;
     device.sync();
 
     let st_path = model_dir.join("model.safetensors");
@@ -167,9 +170,11 @@ pub fn load_hf_llama_model(
         let Some(ceml_name) = map_hf_name_to_ceml(&hf_name) else {
             continue;
         };
-        let Some(param) = param_map.get(&ceml_name) else {
+        let param_opt = param_map.get(&ceml_name);
+        let is_qkv_bias = ceml_name.ends_with(".bias");
+        if param_opt.is_none() && !is_qkv_bias {
             continue;
-        };
+        }
         let meta: StTensorMeta = serde_json::from_value(meta_val)
             .map_err(|e| TensorError::InvalidArg(format!("tensor meta {hf_name}: {e}")))?;
         let byte_len = meta.data_offsets[1] - meta.data_offsets[0];
@@ -198,8 +203,12 @@ pub fn load_hf_llama_model(
         };
 
         let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
-        param.set_data(raw_t)?;
-        loaded_count += 1;
+        if is_qkv_bias {
+            model.set_block_qkv_bias(&ceml_name, ce_tensor::Tensor::from_raw(raw_t, false));
+        } else if let Some(param) = param_opt {
+            param.set_data(raw_t)?;
+            loaded_count += 1;
+        }
         // Periodically poll/reclaim replaced GPU buffers so Metal/Vulkan staging memory
         // never balloons across 290+ large weight uploads (critical on 6-8 GB GPUs).
         if byte_len >= 4 * 1024 * 1024 || loaded_count % 16 == 0 {
@@ -260,9 +269,11 @@ pub fn load_hf_llama_model_w4(
         let Some(ceml_name) = map_hf_name_to_ceml(&hf_name) else {
             continue;
         };
-        let Some(param) = param_map.get(&ceml_name) else {
+        let param_opt = param_map.get(&ceml_name);
+        let is_qkv_bias = ceml_name.ends_with(".bias");
+        if param_opt.is_none() && !is_qkv_bias {
             continue;
-        };
+        }
         let meta: StTensorMeta = serde_json::from_value(meta_val)
             .map_err(|e| TensorError::InvalidArg(format!("tensor meta {hf_name}: {e}")))?;
         let byte_len = meta.data_offsets[1] - meta.data_offsets[0];
@@ -286,7 +297,13 @@ pub fn load_hf_llama_model_w4(
             && meta.shape.len() == 2
             && meta.shape[1] % 32 == 0;
 
-        if is_block_linear {
+        if is_qkv_bias {
+            let b_sz = floats.len() * 4;
+            w4_bytes += b_sz;
+            fp32_bytes += b_sz;
+            let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
+            model.set_block_qkv_bias(&ceml_name, ce_tensor::Tensor::from_raw(raw_t, false));
+        } else if is_block_linear {
             let w4 = ce_tensor::quant_ops::QuantizedW4Matrix::from_fp32_slice(
                 &floats,
                 meta.shape[0],
@@ -296,22 +313,26 @@ pub fn load_hf_llama_model_w4(
             w4_bytes += w4.vram_bytes();
             fp32_bytes += w4.fp32_equivalent_bytes();
             if !model.set_block_linear_w4(&ceml_name, w4) {
-                let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
-                param.set_data(raw_t)?;
+                if let Some(param) = param_opt {
+                    let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
+                    param.set_data(raw_t)?;
+                }
             }
+            loaded_count += 1;
         } else if ceml_name == "tok_emb.weight" && meta.shape.len() == 2 && meta.shape[1] % 32 == 0 {
             let b_sz = floats.len() * 4;
             let vram = model.tok_emb.set_w4(floats, device)?;
             w4_bytes += vram;
             fp32_bytes += b_sz;
-        } else {
+            loaded_count += 1;
+        } else if let Some(param) = param_opt {
             let b_sz = floats.len() * 4;
             w4_bytes += b_sz;
             fp32_bytes += b_sz;
             let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
             param.set_data(raw_t)?;
+            loaded_count += 1;
         }
-        loaded_count += 1;
         if byte_len >= 4 * 1024 * 1024 || loaded_count % 16 == 0 {
             device.sync();
         }

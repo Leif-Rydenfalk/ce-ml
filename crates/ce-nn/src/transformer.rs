@@ -274,6 +274,21 @@ impl TransformerLM {
 
     /// Attach a quantized W4A32 matrix directly onto a transformer block linear projection by `ceml_name`
     /// (e.g. `blocks.0.attn.q_proj.weight` or `blocks.0.ffn.gate_proj.weight`). Returns true if matched.
+    /// Attach a Qwen2/Qwen2.5 attention Q/K/V projection bias (`blocks.{idx}.attn.{q,k,v}_proj.bias`).
+    pub fn set_block_qkv_bias(&mut self, name: &str, bias: Tensor) -> bool {
+        let Some(rest) = name.strip_prefix("blocks.") else { return false; };
+        let Some((idx_s, tail)) = rest.split_once('.') else { return false; };
+        let Ok(idx) = idx_s.parse::<usize>() else { return false; };
+        let Some(blk) = self.blocks.get_mut(idx) else { return false; };
+        match tail {
+            "attn.q_proj.bias" => { blk.attn.q_proj.set_bias(bias); true }
+            "attn.k_proj.bias" => { blk.attn.k_proj.set_bias(bias); true }
+            "attn.v_proj.bias" => { blk.attn.v_proj.set_bias(bias); true }
+            "attn.o_proj.bias" => { blk.attn.o_proj.set_bias(bias); true }
+            _ => false,
+        }
+    }
+
     pub fn set_block_linear_w4(
         &mut self,
         ceml_name: &str,

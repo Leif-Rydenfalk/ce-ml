@@ -53,6 +53,11 @@ impl Linear {
     }
 
     /// Attach a quantized W4A32 weight matrix and drop the FP32 weight buffer immediately (0-byte placeholder).
+    /// Attach an optional bias tensor (e.g. Qwen2/Qwen2.5 `q_proj/k_proj/v_proj.bias`).
+    pub fn set_bias(&mut self, bias: Tensor) {
+        self.bias = Some(bias);
+    }
+
     pub fn set_w4(&mut self, w4: ce_tensor::quant_ops::QuantizedW4Matrix) {
         let shape = self.weight.shape();
         let _ = self.weight.set_data(ce_tensor::RawTensor::from_cpu_arc(Arc::new(Vec::new()), shape));
