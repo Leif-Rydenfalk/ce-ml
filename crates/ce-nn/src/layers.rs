@@ -83,24 +83,67 @@ pub struct Embedding {
     pub weight: Tensor,
     pub vocab_size: usize,
     pub embed_dim: usize,
+    /// Optional W4A32 quantized projection for tied `lm_head` (`7.1x` less VRAM & decode GDDR5 traffic!).
+    pub w4_lm_head: Option<Arc<ce_tensor::quant_ops::QuantizedW4Matrix>>,
+    /// Exact FP32 CPU table for `forward_ids` when GPU `weight` is replaced by `w4_lm_head` (0 GPU VRAM).
+    pub cpu_weight: Option<Arc<Vec<f32>>>,
+    /// Target device for uploaded embedding rows when `cpu_weight` is active.
+    pub target_device: ce_tensor::Device,
 }
 
 impl Embedding {
     pub fn new(vocab_size: usize, embed_dim: usize, vb: VarBuilder) -> Result<Self> {
+        let target_device = vb.device().clone();
         let weight = vb.var("weight", [vocab_size, embed_dim], Init::ScaledNormal(0.02))?;
         Ok(Self {
             weight,
             vocab_size,
             embed_dim,
+            w4_lm_head: None,
+            cpu_weight: None,
+            target_device,
         })
     }
 
+    /// Quantize tied `lm_head` to W4A32 on GPU (`7.1x` smaller) and keep exact FP32 lookup rows in CPU RAM.
+    pub fn set_w4(&mut self, data: Vec<f32>, device: &ce_tensor::Device) -> Result<usize> {
+        let w4 = ce_tensor::quant_ops::QuantizedW4Matrix::from_fp32_slice(
+            &data,
+            self.vocab_size,
+            self.embed_dim,
+            device,
+        )?;
+        let vram = w4.vram_bytes();
+        let shape = self.weight.shape();
+        let _ = self.weight.set_data(ce_tensor::RawTensor::from_cpu_arc(Arc::new(Vec::new()), shape));
+        self.w4_lm_head = Some(Arc::new(w4));
+        self.cpu_weight = Some(Arc::new(data));
+        self.target_device = device.clone();
+        Ok(vram)
+    }
+
     pub fn forward_ids(&self, indices: &[u32], idx_shape: impl Into<ce_tensor::Shape>) -> Result<Tensor> {
+        if let Some(ref table) = self.cpu_weight {
+            let idx_sh = idx_shape.into();
+            let mut out_dims = idx_sh.dims().to_vec();
+            out_dims.push(self.embed_dim);
+            let mut buf = vec![0.0f32; indices.len() * self.embed_dim];
+            for (i, &tok_id) in indices.iter().enumerate() {
+                let id = (tok_id as usize).min(self.vocab_size.saturating_sub(1));
+                let src = &table[id * self.embed_dim..(id + 1) * self.embed_dim];
+                buf[i * self.embed_dim..(i + 1) * self.embed_dim].copy_from_slice(src);
+            }
+            let raw = ce_tensor::RawTensor::from_vec(buf, ce_tensor::Shape::new(out_dims), &self.target_device)?;
+            return Ok(Tensor::from_raw(raw, false));
+        }
         self.weight.embedding(indices, idx_shape)
     }
 
     /// Project hidden states `[..., embed_dim]` back to logits `[..., vocab_size]` using tied weights.
     pub fn project_logits(&self, hidden: &Tensor) -> Result<Tensor> {
+        if let Some(ref w4) = self.w4_lm_head {
+            return ce_tensor::quant_ops::w4_gemm_batch(hidden, w4);
+        }
         hidden.matmul_t(&self.weight)
     }
 }

@@ -299,6 +299,11 @@ pub fn load_hf_llama_model_w4(
                 let raw_t = RawTensor::from_vec(floats, Shape::new(meta.shape), device)?;
                 param.set_data(raw_t)?;
             }
+        } else if ceml_name == "tok_emb.weight" && meta.shape.len() == 2 && meta.shape[1] % 32 == 0 {
+            let b_sz = floats.len() * 4;
+            let vram = model.tok_emb.set_w4(floats, device)?;
+            w4_bytes += vram;
+            fp32_bytes += b_sz;
         } else {
             let b_sz = floats.len() * 4;
             w4_bytes += b_sz;

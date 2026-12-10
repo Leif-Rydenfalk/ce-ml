@@ -729,7 +729,7 @@ fn eval_needle_long_ctx(
         let mut cache = make_cache();
         // Split prefill + final 16-token suffix decode so every KV engine exercises real decode attention
         let split = ids.len().saturating_sub(16);
-        let _ = prefill_chunked_last(model, &ids[..split], &mut cache, 128, &model.tok_emb.weight.device())?;
+        let _ = prefill_chunked_last(model, &ids[..split], &mut cache, 128, &model.tok_emb.target_device)?;
         let mut last = Vec::new();
         for &tid in &ids[split..] {
             last = model
