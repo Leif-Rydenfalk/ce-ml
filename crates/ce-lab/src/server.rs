@@ -24,7 +24,7 @@ use ce_train::{clip_grad_norm, AdamW, AdamWConfig, Optimizer};
 use serde::{Deserialize, Serialize};
 
 use crate::focus_memory::AgentFocusOrchestrator;
-use crate::hf_loader::{load_hf_llama_model, HfBpeTokenizer};
+use crate::hf_loader::{load_hf_llama_model, load_hf_llama_model_w4, HfBpeTokenizer};
 use crate::math_rl::{
     eval_unseen_algebra, format_class_answer, generate_problem, grpo_rl_step, humanize_scratchpad,
     pack_train_pair, train_and_bench_algebra_rl, AlgebraBrain, AlgebraEvalScores, AlgebraProblem,
@@ -225,6 +225,7 @@ pub struct ServerConfig {
     pub rl_steps: usize,
     pub plato_steps: usize,
     pub awake_secs: u64,
+    pub use_w4: bool,
 }
 
 pub struct AppState {
@@ -901,6 +902,7 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
         let sft_steps = cfg.sft_steps;
         let rl_steps = cfg.rl_steps;
         let awake_secs = cfg.awake_secs;
+        let use_w4 = cfg.use_w4;
 
         std::thread::spawn(move || {
             let boot_res = (|| -> Result<()> {
@@ -908,10 +910,10 @@ pub fn run_production_server(cfg: ServerConfig, device: Device) -> Result<()> {
                 let loaded = {
                     let _g = st.gpu_lock.lock().unwrap();
                     println!("[Boot 1/3] Loading SmolLM2-360M-Instruct from {}...", t1_dir.display());
-                    let (smol360_vm, smol360_model, _) = load_hf_llama_model(&t1_dir, 512, &st.device)?;
+                    let (smol360_vm, smol360_model, _) = if use_w4 { load_hf_llama_model_w4(&t1_dir, 512, &st.device)? } else { load_hf_llama_model(&t1_dir, 512, &st.device)? };
                     st.set_boot("loading_models", 28, "Loaded SmolLM2-360M; loading SmolLM2-135M...", false, false, false, None);
                     println!("[Boot 1/3] Loading SmolLM2-135M-Instruct from {}...", model_dir.display());
-                    let (smol_vm, smol_model, _) = load_hf_llama_model(&model_dir, 512, &st.device)?;
+                    let (smol_vm, smol_model, _) = if use_w4 { load_hf_llama_model_w4(&model_dir, 512, &st.device)? } else { load_hf_llama_model(&model_dir, 512, &st.device)? };
                     let smol_tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                     // 1-pass needle-targeted DuoAttention retrieval-head calibration (top-33%)
                     let cal_filler = "Engineers calibrated the optical relay array near the mountain ridge during clear weather. ";

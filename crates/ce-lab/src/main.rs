@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use ce_tensor::{Device, Result};
 
-use crate::hf_loader::{load_hf_llama_model, HfBpeTokenizer};
+use crate::hf_loader::{load_hf_llama_model, load_hf_llama_model_w4, HfBpeTokenizer};
 use crate::math_rl::train_and_bench_algebra_rl;
 use crate::platos_key::PlatonicMoESystem;
 use crate::server::{run_production_server, ServerConfig};
@@ -99,7 +99,12 @@ fn main() {
             }
             "pool-bench" => {
                 let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
-                let (_, model, _) = load_hf_llama_model(&model_dir, 512, &device)?;
+                let use_w4 = rest.iter().any(|a| a == "--w4");
+                let (_, model, _) = if use_w4 {
+                    load_hf_llama_model_w4(&model_dir, 512, &device)?
+                } else {
+                    load_hf_llama_model(&model_dir, 512, &device)?
+                };
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 kv_sota::run_pool_bench(&model, &tok, &device)
             }
@@ -109,7 +114,12 @@ fn main() {
                 let ctx = arg_usize(rest, "--ctx", 1024);
                 let only = arg_str(rest, "--only", "");
                 let only_opt = if only.is_empty() { None } else { Some(only.as_str()) };
-                let (_, model, _) = load_hf_llama_model(&model_dir, ctx + 512, &device)?;
+                let use_w4 = rest.iter().any(|a| a == "--w4");
+                let (_, model, _) = if use_w4 {
+                    load_hf_llama_model_w4(&model_dir, ctx + 512, &device)?
+                } else {
+                    load_hf_llama_model(&model_dir, ctx + 512, &device)?
+                };
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 kv_sota::run_basin_long_ctx_bench(&model, &tok, &valid, ctx, only_opt, &device)
             }
@@ -179,6 +189,7 @@ fn main() {
                     rl_steps: arg_usize(rest, "--rl-steps", 20),
                     plato_steps: arg_usize(rest, "--plato-steps", 80),
                     awake_secs: arg_usize(rest, "--awake-secs", 90) as u64,
+                    use_w4: rest.iter().any(|a| a == "--w4"),
                 };
                 run_production_server(cfg, device)
             }

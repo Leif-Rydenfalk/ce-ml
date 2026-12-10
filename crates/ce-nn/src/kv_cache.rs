@@ -1474,22 +1474,44 @@ impl SmartLayerKvCache {
                 stream_win,
                 recent_fp_len,
                 retrieval_mask_bits,
-            } => Ok(SwappedLayerKv::TurboQuantGpu {
-                k_packed: k_packed.to_host_vec(device)?,
-                v_packed: v_packed.to_host_vec(device)?,
-                meta: meta.to_host_vec(device)?,
-                sink_k: sink_k.to_host_vec(device)?,
-                sink_v: sink_v.to_host_vec(device)?,
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                seq_len: *seq_len,
-                sink_len: *sink_len,
-                stream_win: *stream_win,
-                recent_fp_len: *recent_fp_len,
-                retrieval_mask_bits: *retrieval_mask_bits,
-            }),
+            } => {
+                // Sparse Duo-aware compaction: retrieval heads keep 0..seq_len, streaming heads keep 0..min(seq_len, sink+stream_win)!
+                let full_kp = k_packed.to_host_vec(device)?;
+                let full_vp = v_packed.to_host_vec(device)?;
+                let full_m = meta.to_host_vec(device)?;
+                let d8 = *d / 8;
+                let stream_cap = *sink_len + *stream_win;
+                let mut ckp = Vec::new();
+                let mut cvp = Vec::new();
+                let mut cm = Vec::new();
+                for bi in 0..*b {
+                    for h in 0..*h_kv {
+                        let bh_kv = bi * *h_kv + h;
+                        let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
+                        let keep = if is_ret { *seq_len } else { (*seq_len).min(stream_cap) };
+                        let s0 = bh_kv * *capacity;
+                        ckp.extend_from_slice(&full_kp[s0 * d8..(s0 + keep) * d8]);
+                        cvp.extend_from_slice(&full_vp[s0 * d8..(s0 + keep) * d8]);
+                        cm.extend_from_slice(&full_m[s0 * 3..(s0 + keep) * 3]);
+                    }
+                }
+                Ok(SwappedLayerKv::TurboQuantGpu {
+                    k_packed: ckp,
+                    v_packed: cvp,
+                    meta: cm,
+                    sink_k: sink_k.to_host_vec(device)?,
+                    sink_v: sink_v.to_host_vec(device)?,
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    seq_len: *seq_len,
+                    sink_len: *sink_len,
+                    stream_win: *stream_win,
+                    recent_fp_len: *recent_fp_len,
+                    retrieval_mask_bits: *retrieval_mask_bits,
+                })
+            }
             Self::BasinQuest(l) => Ok(SwappedLayerKv::BasinQuest(l.clone())),
             Self::KiviQ4Gpu {
                 k_packed,
@@ -1669,22 +1691,43 @@ impl SmartLayerKvCache {
                 stream_win,
                 recent_fp_len,
                 retrieval_mask_bits,
-            } => Ok(Self::TurboQuantGpu {
-                k_packed: DeviceU32Buf::from_slice(k_packed, device),
-                v_packed: DeviceU32Buf::from_slice(v_packed, device),
-                meta: DeviceF32Buf::from_slice(meta, device),
-                sink_k: DeviceF32Buf::from_slice(sink_k, device),
-                sink_v: DeviceF32Buf::from_slice(sink_v, device),
-                b: *b,
-                h_kv: *h_kv,
-                d: *d,
-                capacity: *capacity,
-                seq_len: *seq_len,
-                sink_len: *sink_len,
-                stream_win: *stream_win,
-                recent_fp_len: *recent_fp_len,
-                retrieval_mask_bits: *retrieval_mask_bits,
-            }),
+            } => {
+                let d8 = *d / 8;
+                let slots = *b * *h_kv * *capacity;
+                let stream_cap = *sink_len + *stream_win;
+                let mut fkp = vec![0u32; slots * d8];
+                let mut fvp = vec![0u32; slots * d8];
+                let mut fm = vec![0.0f32; slots * 3];
+                let mut cur = 0usize;
+                for bi in 0..*b {
+                    for h in 0..*h_kv {
+                        let bh_kv = bi * *h_kv + h;
+                        let is_ret = ((*retrieval_mask_bits >> (h & 31)) & 1) != 0;
+                        let keep = if is_ret { *seq_len } else { (*seq_len).min(stream_cap) };
+                        let d0 = bh_kv * *capacity;
+                        fkp[d0 * d8..(d0 + keep) * d8].copy_from_slice(&k_packed[cur * d8..(cur + keep) * d8]);
+                        fvp[d0 * d8..(d0 + keep) * d8].copy_from_slice(&v_packed[cur * d8..(cur + keep) * d8]);
+                        fm[d0 * 3..(d0 + keep) * 3].copy_from_slice(&meta[cur * 3..(cur + keep) * 3]);
+                        cur += keep;
+                    }
+                }
+                Ok(Self::TurboQuantGpu {
+                    k_packed: DeviceU32Buf::from_slice(&fkp, device),
+                    v_packed: DeviceU32Buf::from_slice(&fvp, device),
+                    meta: DeviceF32Buf::from_slice(&fm, device),
+                    sink_k: DeviceF32Buf::from_slice(sink_k, device),
+                    sink_v: DeviceF32Buf::from_slice(sink_v, device),
+                    b: *b,
+                    h_kv: *h_kv,
+                    d: *d,
+                    capacity: *capacity,
+                    seq_len: *seq_len,
+                    sink_len: *sink_len,
+                    stream_win: *stream_win,
+                    recent_fp_len: *recent_fp_len,
+                    retrieval_mask_bits: *retrieval_mask_bits,
+                })
+            }
             SwappedLayerKv::BasinQuest(l) => Ok(Self::BasinQuest(l.clone())),
             SwappedLayerKv::KiviQ4Gpu {
                 k_packed,

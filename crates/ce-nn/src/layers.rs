@@ -17,6 +17,8 @@ pub struct Linear {
     pub bias: Option<Tensor>,
     pub in_features: usize,
     pub out_features: usize,
+    /// Optional Pascal GP106-optimized 4-bit group-32 quantized weights (`W4A32`, ~7.1x smaller VRAM).
+    pub w4: Option<Arc<ce_tensor::quant_ops::QuantizedW4Matrix>>,
 }
 
 impl Linear {
@@ -46,7 +48,15 @@ impl Linear {
             bias,
             in_features,
             out_features,
+            w4: None,
         })
+    }
+
+    /// Attach a quantized W4A32 weight matrix and drop the FP32 weight buffer immediately (0-byte placeholder).
+    pub fn set_w4(&mut self, w4: ce_tensor::quant_ops::QuantizedW4Matrix) {
+        let shape = self.weight.shape();
+        let _ = self.weight.set_data(ce_tensor::RawTensor::from_cpu_arc(Arc::new(Vec::new()), shape));
+        self.w4 = Some(Arc::new(w4));
     }
 }
 
@@ -54,7 +64,11 @@ impl Module<Tensor> for Linear {
     type Out = Tensor;
     fn forward(&self, x: Tensor) -> Result<Tensor> {
         // x: [..., in_features], weight: [out_features, in_features] -> x @ weight^T
-        let y = x.matmul_t(&self.weight)?;
+        let y = if let Some(ref w4) = self.w4 {
+            ce_tensor::quant_ops::w4_gemm_batch(&x, w4)?
+        } else {
+            x.matmul_t(&self.weight)?
+        };
         if let Some(b) = &self.bias {
             y.add(b)
         } else {

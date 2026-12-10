@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 const MAX_BUFFERS_PER_BUCKET: usize = 64;
 const MIN_BUCKET_BYTES: u64 = 64;
-const MAX_POOLABLE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_TOTAL_POOLED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_POOLABLE_BUFFER_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TOTAL_POOLED_BYTES: u64 = 48 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PoolStats {

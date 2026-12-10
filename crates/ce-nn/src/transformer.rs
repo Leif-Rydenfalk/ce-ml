@@ -272,6 +272,43 @@ impl TransformerLM {
         })
     }
 
+    /// Attach a quantized W4A32 matrix directly onto a transformer block linear projection by `ceml_name`
+    /// (e.g. `blocks.0.attn.q_proj.weight` or `blocks.0.ffn.gate_proj.weight`). Returns true if matched.
+    pub fn set_block_linear_w4(
+        &mut self,
+        ceml_name: &str,
+        w4: ce_tensor::quant_ops::QuantizedW4Matrix,
+    ) -> bool {
+        let Some(rest) = ceml_name.strip_prefix("blocks.") else {
+            return false;
+        };
+        let Some((idx_s, tail)) = rest.split_once('.') else {
+            return false;
+        };
+        let Ok(idx) = idx_s.parse::<usize>() else {
+            return false;
+        };
+        let Some(blk) = self.blocks.get_mut(idx) else {
+            return false;
+        };
+        match tail {
+            "attn.q_proj.weight" => { blk.attn.q_proj.set_w4(w4); true }
+            "attn.k_proj.weight" => { blk.attn.k_proj.set_w4(w4); true }
+            "attn.v_proj.weight" => { blk.attn.v_proj.set_w4(w4); true }
+            "attn.o_proj.weight" => { blk.attn.o_proj.set_w4(w4); true }
+            "ffn.gate_proj.weight" => {
+                if let Ffn::SwiGLU(ref mut sw) = blk.ffn { sw.gate_proj.set_w4(w4); true } else { false }
+            }
+            "ffn.up_proj.weight" => {
+                if let Ffn::SwiGLU(ref mut sw) = blk.ffn { sw.up_proj.set_w4(w4); true } else { false }
+            }
+            "ffn.down_proj.weight" => {
+                if let Ffn::SwiGLU(ref mut sw) = blk.ffn { sw.down_proj.set_w4(w4); true } else { false }
+            }
+            _ => false,
+        }
+    }
+
     pub fn new_kv_cache(&self) -> KvCache {
         KvCache::new(self.blocks.len())
     }

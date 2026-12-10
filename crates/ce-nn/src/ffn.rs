@@ -53,6 +53,12 @@ impl SwiGLU {
 impl Module<Tensor> for SwiGLU {
     type Out = Tensor;
     fn forward(&self, x: Tensor) -> Result<Tensor> {
+        if let (Some(gw), Some(uw)) = (&self.gate_proj.w4, &self.up_proj.w4) {
+            if self.gate_proj.bias.is_none() && self.up_proj.bias.is_none() {
+                let fused = ce_tensor::quant_ops::w4_fused_swiglu_batch(&x, gw, uw)?;
+                return self.down_proj.forward(fused);
+            }
+        }
         let gate = self.gate_proj.forward(x.clone())?.silu()?;
         let up = self.up_proj.forward(x)?;
         let fused = gate.mul(&up)?;

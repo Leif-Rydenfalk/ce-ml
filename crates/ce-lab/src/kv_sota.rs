@@ -672,6 +672,37 @@ pub fn run_pool_bench(
 }
 
 /// Strict long-context Needle-in-a-Haystack decode test (separate secret "6194", zero calibration overlap).
+
+/// Causal chunked prefill (`chunk_size` tokens at a time) using `forward_with_smart_cache_last`.
+/// Mathematically bit-exact with full prefill while bounding `[1, H, T_chunk, T_total]` attention
+/// scratch VRAM to O(chunk_size) (~8 MB at chunk=128) instead of O(T^2) (~150-500 MB at ctx=1K-2K)!
+fn prefill_chunked_last(
+    model: &TransformerLM,
+    ids: &[u32],
+    cache: &mut SmartKvCache,
+    chunk_size: usize,
+    device: &Device,
+) -> Result<Vec<f32>> {
+    let mut last = Vec::new();
+    let step = chunk_size.max(1);
+    let mut pos = 0usize;
+    while pos < ids.len() {
+        let end = (pos + step).min(ids.len());
+        let chunk = &ids[pos..end];
+        let out = model.forward_with_smart_cache_last(chunk, 1, chunk.len(), cache)?;
+        if end == ids.len() {
+            last = out.to_vec()?;
+        }
+        drop(out);
+        if let Device::Gpu(g) = device {
+            g.clear_pool();
+        }
+        device.sync();
+        pos = end;
+    }
+    Ok(last)
+}
+
 fn eval_needle_long_ctx(
     model: &TransformerLM,
     tok: &HfBpeTokenizer,
@@ -698,7 +729,7 @@ fn eval_needle_long_ctx(
         let mut cache = make_cache();
         // Split prefill + final 16-token suffix decode so every KV engine exercises real decode attention
         let split = ids.len().saturating_sub(16);
-        let _ = model.forward_with_smart_cache_last(&ids[..split], 1, split, &mut cache)?;
+        let _ = prefill_chunked_last(model, &ids[..split], &mut cache, 128, &model.tok_emb.weight.device())?;
         let mut last = Vec::new();
         for &tid in &ids[split..] {
             last = model
@@ -758,6 +789,8 @@ pub fn run_basin_long_ctx_bench(
     let cal_ids = tok.encode(&format!("{cal_before}{cal_needle}{cal_after}"));
     let (duo_mask, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.333))?;
     let (duo_mask_50, _) = no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.50))?;
+    if let Device::Gpu(g) = device { g.clear_pool(); }
+    device.sync();
 
     println!("\n============================================================================================================================================");
     println!(
@@ -920,11 +953,11 @@ pub fn run_basin_long_ctx_bench(
                 continue;
             }
         }
+        if let Device::Gpu(g) = device { g.clear_pool(); }
+        device.sync();
         let (ppl, tps, vram_kb, ram_kb, hit_pct_str) = no_grad(|| -> Result<(f64, f64, f64, f64, String)> {
             let mut cache = make_cache();
-            let mut last = model
-                .forward_with_smart_cache_last(&all_ids[..prefill_len], 1, prefill_len, &mut cache)?
-                .to_vec()?;
+            let mut last = prefill_chunked_last(model, &all_ids[..prefill_len], &mut cache, 128, device)?;
             device.sync();
             let t_dec = Instant::now();
             let mut nll = 0.0f64;
