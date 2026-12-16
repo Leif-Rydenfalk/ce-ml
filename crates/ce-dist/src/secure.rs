@@ -10,9 +10,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -242,27 +242,48 @@ pub fn sign_request_with(
 
 struct ReplayCache {
     entries: HashMap<([u8; 32], String), u64>,
+    per_key: HashMap<[u8; 32], usize>,
+    /// Strictly monotonic FIFO ordered by `t0` (monotonic arrival timestamp).
+    /// Any request accepted at `t0` had `ts <= t0 + MAX_SKEW_SECS`, so once
+    /// `effective_now > t0 + 2 * MAX_SKEW_SECS`, any replay is rejected as `Stale`.
     order: VecDeque<(u64, ([u8; 32], String))>,
     max_entries: usize,
+    max_per_key: usize,
+    max_now: u64,
 }
 
 impl ReplayCache {
-    fn new(max_entries: usize) -> Self {
+    fn new(max_entries: usize, max_per_key: usize) -> Self {
+        let cap = max_entries.max(1);
         Self {
             entries: HashMap::new(),
+            per_key: HashMap::new(),
             order: VecDeque::new(),
-            max_entries: max_entries.max(1),
+            max_entries: cap,
+            max_per_key: max_per_key.clamp(1, cap),
+            max_now: 0,
         }
     }
 
-    /// Amortized O(1) expiry + bounded cap. Never grows unbounded and never evicts unexpired nonces.
+    /// Strict amortized O(1) expiry + global & per-key hard caps (ZERO O(N) `retain()` scans under Mutex).
+    /// Also checks `ts` against monotonic `t0 = now.max(self.max_now)` so backward NTP jumps cannot reopen replays.
     fn check_and_insert(&mut self, pk: [u8; 32], nonce: &str, ts: u64, now: u64) -> Result<(), AuthErr> {
-        // Evict expired entries from the front of the FIFO queue (amortized O(1)).
-        while let Some(&(front_ts, _)) = self.order.front() {
-            if now.abs_diff(front_ts) > 2 * MAX_SKEW_SECS {
-                if let Some((old_ts, old_key)) = self.order.pop_front() {
-                    if self.entries.get(&old_key).copied() == Some(old_ts) {
+        let t0 = now.max(self.max_now);
+        self.max_now = t0;
+        if t0.abs_diff(ts) > MAX_SKEW_SECS {
+            return Err(AuthErr::Stale);
+        }
+        while let Some(&(front_t0, _)) = self.order.front() {
+            if t0.saturating_sub(front_t0) > 2 * MAX_SKEW_SECS {
+                if let Some((old_t0, old_key)) = self.order.pop_front() {
+                    if self.entries.get(&old_key).copied() == Some(old_t0) {
                         self.entries.remove(&old_key);
+                        if let Some(cnt) = self.per_key.get_mut(&old_key.0) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                self.per_key.remove(&old_key.0);
+                            }
+                        }
                     }
                 }
             } else {
@@ -273,16 +294,13 @@ impl ReplayCache {
         if self.entries.contains_key(&key) {
             return Err(AuthErr::Replay);
         }
-        // If still at hard capacity (all entries unexpired), do a bounded sweep once; if still full, rate-limit (429).
-        if self.entries.len() >= self.max_entries {
-            self.entries.retain(|_, t| now.abs_diff(*t) <= 2 * MAX_SKEW_SECS);
-            self.order.retain(|(t, k)| now.abs_diff(*t) <= 2 * MAX_SKEW_SECS && self.entries.contains_key(k));
-            if self.entries.len() >= self.max_entries {
-                return Err(AuthErr::RateLimited);
-            }
+        let key_count = self.per_key.get(&pk).copied().unwrap_or(0);
+        if self.entries.len() >= self.max_entries || key_count >= self.max_per_key {
+            return Err(AuthErr::RateLimited);
         }
-        self.entries.insert(key.clone(), ts);
-        self.order.push_back((ts, key));
+        self.entries.insert(key.clone(), t0);
+        *self.per_key.entry(pk).or_insert(0) += 1;
+        self.order.push_back((t0, key));
         Ok(())
     }
 }
@@ -294,12 +312,20 @@ pub struct Auth {
 
 impl Auth {
     pub fn new(trusted: impl IntoIterator<Item = [u8; 32]>) -> Result<Self, String> {
-        Self::with_replay_cap(trusted, MAX_SEEN_NONCES)
+        Self::with_replay_limits(trusted, MAX_SEEN_NONCES, (MAX_SEEN_NONCES / 4).max(1))
     }
 
     pub fn with_replay_cap(
         trusted: impl IntoIterator<Item = [u8; 32]>,
         max_seen: usize,
+    ) -> Result<Self, String> {
+        Self::with_replay_limits(trusted, max_seen, max_seen)
+    }
+
+    pub fn with_replay_limits(
+        trusted: impl IntoIterator<Item = [u8; 32]>,
+        max_seen: usize,
+        max_per_key: usize,
     ) -> Result<Self, String> {
         let trusted: HashSet<[u8; 32]> = trusted.into_iter().collect();
         if trusted.is_empty() {
@@ -307,7 +333,7 @@ impl Auth {
         }
         Ok(Self {
             trusted,
-            seen: Mutex::new(ReplayCache::new(max_seen)),
+            seen: Mutex::new(ReplayCache::new(max_seen, max_per_key)),
         })
     }
 
@@ -485,7 +511,404 @@ pub fn parse_stage1_frame(body: &[u8], expect_d: usize) -> Result<Stage1Frame<'_
     Ok(Stage1Frame { b, t, d, scale, q })
 }
 
-// ── Discovery + failover (ce-scale) ─────────────────────────────────────────
+// ── CE-DISC-1: Signed Ed25519 UDP Multicast & Emergent Discovery ────────────
+
+/// Canonical CE-DISC-1 LAN multicast group (`239.77.67.69`, ASCII `"MCE"`) and port (`47769`),
+/// shared byte-for-byte with `cell.registry` v3 (`discovery.rs`).
+pub const CE_DISC_MCAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 77, 67, 69);
+pub const CE_DISC_MCAST_PORT: u16 = 47769;
+pub const MAX_CE_DISC_DATAGRAM: usize = 8192;
+pub const MAX_CE_DISC_SKEW_SECS: u64 = 300;
+pub const MAX_CE_DISC_TTL_SECS: u64 = 7 * 86_400;
+
+/// Normalize legacy `cell://` URI aliases silently to canonical `ce://`.
+pub fn normalize_ce_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("cell://") {
+        format!("ce://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Signed Ed25519 capability advertisement (`CE-DISC-1` `ShardNodeCapability`),
+/// wire-compatible byte-for-byte with `cell.registry` v3 `ShardNodeCapEnvelope`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShardNodeCapability {
+    pub node_id: String,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub cap: String,
+    #[serde(default)]
+    pub ce_uri: String,
+    #[serde(default)]
+    pub door_addr: String,
+    #[serde(default)]
+    pub org_tags: Vec<String>,
+    #[serde(default)]
+    pub ram_free_mb: u32,
+    #[serde(default)]
+    pub vram_free_mb: u32,
+    #[serde(default)]
+    pub load_pct: u8,
+    #[serde(default)]
+    pub rtt_ms: u16,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub meta_json: String,
+    pub ts_unix: u64,
+    pub ttl_s: u64,
+    pub sig_hex: String,
+}
+
+impl ShardNodeCapability {
+    pub fn effective_cap(&self) -> String {
+        if !self.cap.is_empty() {
+            self.cap.clone()
+        } else if !self.model.is_empty() {
+            format!("ai.llm.{}", self.model)
+        } else {
+            "compute.llm.shard".to_string()
+        }
+    }
+
+    pub fn effective_ce_uri(&self) -> String {
+        if !self.ce_uri.is_empty() {
+            normalize_ce_uri(&self.ce_uri)
+        } else if !self.model.is_empty() {
+            format!("ce://llm/{}", self.model)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Matches `cell.registry` v3 `From<ShardNodeCapEnvelope> for CapAdvert` (`"lan"` default).
+    pub fn effective_region(&self) -> String {
+        let r = self.region.trim();
+        if r.is_empty() { "lan".to_string() } else { r.to_string() }
+    }
+
+    /// Matches `cell.registry` v3 `From<ShardNodeCapEnvelope> for CapAdvert` (`"{}"` default).
+    pub fn effective_meta_json(&self) -> String {
+        let m = self.meta_json.trim();
+        if m.is_empty() { "{}".to_string() } else { m.to_string() }
+    }
+
+    /// Canonical domain-separated signing payload matching `cell.registry` v3 `advert_sign_bytes`.
+    pub fn advert_sign_bytes(&self) -> Vec<u8> {
+        let cap = self.effective_cap();
+        let uri = self.effective_ce_uri();
+        let region = self.effective_region();
+        let meta = self.effective_meta_json();
+        let orgs = self.org_tags.join(",");
+        format!(
+            "ce-disc-1|advert|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.node_id.to_ascii_lowercase(),
+            self.node_name,
+            cap,
+            uri,
+            self.door_addr,
+            orgs,
+            self.ram_free_mb,
+            self.vram_free_mb,
+            self.load_pct,
+            self.rtt_ms,
+            region,
+            meta,
+            self.ts_unix,
+            self.ttl_s
+        )
+        .into_bytes()
+    }
+
+    /// Populate canonical fields (including `region="lan"` & `meta_json="{}"`) and sign with Ed25519.
+    pub fn sign(&mut self, sk: &SigningKey) {
+        self.node_id = to_hex(sk.verifying_key().as_bytes());
+        self.cap = self.effective_cap();
+        self.ce_uri = self.effective_ce_uri();
+        self.region = self.effective_region();
+        self.meta_json = self.effective_meta_json();
+        if self.ts_unix == 0 {
+            self.ts_unix = now_secs();
+        }
+        if self.ttl_s == 0 {
+            self.ttl_s = 60;
+        }
+        let sig = sk.sign(&self.advert_sign_bytes());
+        self.sig_hex = to_hex(&sig.to_bytes());
+    }
+
+    /// Fail-closed Ed25519 + delimiter/address sanity + freshness + optional trust-set verification.
+    pub fn verify(
+        &self,
+        trusted: Option<&HashSet<[u8; 32]>>,
+        now: u64,
+    ) -> Result<[u8; 32], AuthErr> {
+        let eff_cap = self.effective_cap();
+        let eff_uri = self.effective_ce_uri();
+        let eff_region = self.effective_region();
+        if eff_cap.is_empty()
+            || self.ttl_s == 0
+            || self.ttl_s > MAX_CE_DISC_TTL_SECS
+            || self.meta_json.len() > 1024
+            || self.org_tags.len() > 16
+        {
+            return Err(AuthErr::Malformed);
+        }
+        // Reject pipe delimiter injection across all signing-payload fields (matches cell.registry).
+        let no_pipe = |s: &str| !s.contains('|') && !s.bytes().any(|b| b.is_ascii_control());
+        if !no_pipe(&self.node_name)
+            || !no_pipe(&eff_cap)
+            || !no_pipe(&eff_uri)
+            || !no_pipe(&self.door_addr)
+            || !no_pipe(&eff_region)
+            || self.org_tags.iter().any(|t| !no_pipe(t) || t.contains(','))
+        {
+            return Err(AuthErr::Malformed);
+        }
+        // Validate routable door_addr (reject empty, whitespace, unspecified 0.0.0.0/::, or port 0).
+        let addr_s = self.door_addr.trim();
+        if addr_s.is_empty() || addr_s != self.door_addr || addr_s.chars().any(char::is_whitespace) {
+            return Err(AuthErr::Malformed);
+        }
+        let parsed_addr: SocketAddr = addr_s.parse().map_err(|_| AuthErr::Malformed)?;
+        if parsed_addr.ip().is_unspecified() || parsed_addr.port() == 0 {
+            return Err(AuthErr::Malformed);
+        }
+        if self.ts_unix > now.saturating_add(MAX_CE_DISC_SKEW_SECS) {
+            return Err(AuthErr::Stale);
+        }
+        if now > self.ts_unix.saturating_add(self.ttl_s) {
+            return Err(AuthErr::Stale);
+        }
+        let pk = from_hex_n::<32>(&self.node_id).ok_or(AuthErr::Malformed)?;
+        let sig = from_hex_n::<64>(&self.sig_hex).ok_or(AuthErr::Malformed)?;
+        if let Some(set) = trusted {
+            if !set.contains(&pk) {
+                return Err(AuthErr::UntrustedKey);
+            }
+        }
+        let vk = VerifyingKey::from_bytes(&pk).map_err(|_| AuthErr::Malformed)?;
+        vk.verify_strict(&self.advert_sign_bytes(), &Signature::from_bytes(&sig))
+            .map_err(|_| AuthErr::BadSignature)?;
+        Ok(pk)
+    }
+}
+
+/// Wire mirror of `cell.registry` v3 `LanFrame` (`{"frame":"Advert","data":{...}}`).
+#[derive(serde::Deserialize)]
+#[serde(tag = "frame", content = "data")]
+enum LanFrameEnvelope {
+    Advert(ShardNodeCapability),
+}
+
+/// Decode either a `cell.registry` v3 `LanFrame::Advert` OR a raw `ShardNodeCapability` JSON datagram.
+pub fn decode_lan_advert(datagram: &[u8]) -> Option<ShardNodeCapability> {
+    if datagram.is_empty() || datagram.len() > MAX_CE_DISC_DATAGRAM {
+        return None;
+    }
+    if let Ok(LanFrameEnvelope::Advert(adv)) = serde_json::from_slice::<LanFrameEnvelope>(datagram) {
+        return Some(adv);
+    }
+    serde_json::from_slice::<ShardNodeCapability>(datagram).ok()
+}
+
+/// Resolve a routable advertise address for a bound listener (never advertises `0.0.0.0:<port>`).
+pub fn resolve_advertise_addr(bound: SocketAddr, explicit_adv: &str) -> String {
+    let explicit = explicit_adv.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if !bound.ip().is_unspecified() {
+        return bound.to_string();
+    }
+    // Probe OS routing table for our primary LAN/mesh IPv4 (no packets transmitted for UDP connect).
+    let detected_ip = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("192.0.2.1:80")?;
+            s.local_addr()
+        })
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_unspecified())
+        .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    SocketAddr::new(detected_ip, bound.port()).to_string()
+}
+
+/// Bind a reusable UDP socket (`SO_REUSEADDR` + `SO_REUSEPORT` on Unix) so co-located `cell.registry`
+/// and `ce-dist` processes can both listen on `239.77.67.69:47769` without `EADDRINUSE`.
+pub fn bind_reusable_udp(bind_addr: SocketAddrV4) -> std::io::Result<UdpSocket> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: Standard POSIX socket/setsockopt/bind sequence with full error checking and fd cleanup.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let one: libc::c_int = 1;
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let sa = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: bind_addr.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(bind_addr.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            if libc::bind(
+                fd,
+                (&sa as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) < 0
+            {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+            Ok(UdpSocket::from_raw_fd(fd))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        UdpSocket::bind(bind_addr)
+    }
+}
+
+/// Broadcast a signed `ShardNodeCapability` to a UDP destination (with optional broadcast fallback).
+pub fn broadcast_capability_to(
+    advert: &ShardNodeCapability,
+    dest: SocketAddrV4,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec(advert).map_err(|e| e.to_string())?;
+    if payload.len() > MAX_CE_DISC_DATAGRAM {
+        return Err("CE-DISC-1 advert exceeds MAX_CE_DISC_DATAGRAM".into());
+    }
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let _ = sock.set_multicast_loop_v4(true);
+    let _ = sock.set_multicast_ttl_v4(2);
+    if sock.send_to(&payload, dest).is_ok() {
+        return Ok(());
+    }
+    let _ = sock.set_broadcast(true);
+    sock.send_to(&payload, SocketAddrV4::new(Ipv4Addr::BROADCAST, dest.port()))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Broadcast a signed `ShardNodeCapability` onto canonical CE-DISC-1 multicast `239.77.67.69:47769`.
+pub fn broadcast_capability(advert: &ShardNodeCapability) -> Result<(), String> {
+    broadcast_capability_to(advert, SocketAddrV4::new(CE_DISC_MCAST_GROUP, CE_DISC_MCAST_PORT))
+}
+
+/// Listen briefly on an already-bound UDP socket for signed CE-DISC-1 adverts (`LanFrame::Advert` or `ShardNodeCapability`).
+/// Fail-closed: drops unsigned, tampered, stale, or untrusted packets.
+pub fn discover_lan_capabilities_on_sock(
+    sock: UdpSocket,
+    join_multicast: bool,
+    cap_filter: Option<&str>,
+    timeout: Duration,
+    trusted: Option<&HashSet<[u8; 32]>>,
+) -> Vec<ShardNodeCapability> {
+    if join_multicast {
+        let _ = sock.join_multicast_v4(&CE_DISC_MCAST_GROUP, &Ipv4Addr::UNSPECIFIED);
+    }
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+    let deadline = Instant::now() + timeout;
+    let mut best: HashMap<([u8; 32], String), ShardNodeCapability> = HashMap::new();
+    let mut buf = [0u8; MAX_CE_DISC_DATAGRAM + 1];
+
+    while Instant::now() < deadline && best.len() < 256 {
+        let Ok((n, _src)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        let Some(mut adv) = decode_lan_advert(&buf[..n]) else {
+            continue;
+        };
+        let now = now_secs();
+        let Ok(pk) = adv.verify(trusted, now) else {
+            continue;
+        };
+        adv.ce_uri = adv.effective_ce_uri();
+        let eff_cap = adv.effective_cap();
+        if let Some(f) = cap_filter {
+            if eff_cap != f && !eff_cap.starts_with(f) && !adv.ce_uri.contains(f) {
+                continue;
+            }
+        }
+        let key = (pk, eff_cap);
+        match best.get(&key) {
+            Some(prev) if prev.ts_unix >= adv.ts_unix => {}
+            _ => {
+                best.insert(key, adv);
+            }
+        }
+    }
+    best.into_values().collect()
+}
+
+/// Bind reusable UDP socket and listen briefly for signed CE-DISC-1 adverts.
+pub fn discover_lan_capabilities_on(
+    bind_addr: SocketAddrV4,
+    join_multicast: bool,
+    cap_filter: Option<&str>,
+    timeout: Duration,
+    trusted: Option<&HashSet<[u8; 32]>>,
+) -> Vec<ShardNodeCapability> {
+    let Ok(sock) = bind_reusable_udp(bind_addr) else {
+        return Vec::new();
+    };
+    discover_lan_capabilities_on_sock(sock, join_multicast, cap_filter, timeout, trusted)
+}
+
+/// Extract fail-closed Ed25519-verified endpoints from `cell.registry FindCap` JSON response.
+/// Only adverts signed by a key in `trusted` with a valid routable `door_addr` are accepted.
+pub fn parse_registry_find_cap(
+    json_str: &str,
+    trusted: &HashSet<[u8; 32]>,
+    now: u64,
+) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return Vec::new();
+    };
+    let arr = v
+        .as_array()
+        .or_else(|| v["matches"].as_array())
+        .or_else(|| v["items"].as_array());
+    let mut out = Vec::new();
+    for item in arr.into_iter().flatten() {
+        let adv_val = if item.get("advert").is_some() { &item["advert"] } else { item };
+        let Ok(adv) = serde_json::from_value::<ShardNodeCapability>(adv_val.clone()) else {
+            continue;
+        };
+        if adv.verify(Some(trusted), now).is_err() {
+            continue;
+        }
+        let ep = adv.door_addr.trim().to_string();
+        if !ep.is_empty() && !out.contains(&ep) {
+            out.push(ep);
+        }
+    }
+    out
+}
 
 /// Discover live approved peer endpoints from `ce-scale status` JSON:
 /// - If `capability` is provided, first checks `serves[]` for matching `allowed_caps` / `name` (zero hardcoded ports!).
@@ -553,12 +976,63 @@ pub fn parse_scale_capability_serves(status_json: &str, capability: &str) -> Vec
     out
 }
 
+/// Emergent CE-DISC-1 peer discovery (zero hardcoded ports or IPs, fail-closed Ed25519):
+/// 1. Signed Ed25519 UDP multicast `ShardNodeCapability`/`LanFrame::Advert` (`239.77.67.69:47769`)
+/// 2. `cell.registry` v3 `FindCap` (persisted mesh/village capability index, verified against trusted keys)
+/// 3. `ce-scale status` `serves[]` & emergent peer fallback
 pub fn discover_peers(port: Option<u16>, capability: Option<&str>) -> Vec<String> {
-    let out = std::process::Command::new("ce-scale").arg("status").output();
-    match out {
-        Ok(o) if o.status.success() => {
+    let mut eps: Vec<String> = Vec::new();
+    // Fail-closed: only accept LAN UDP or registry adverts when a local trust root set is configured.
+    if let Ok(auth) = Auth::from_env([]) {
+        let trusted_keys = &auth.trusted;
+
+        // 1. CE-DISC-1 LAN UDP multicast signed adverts
+        let lan_adverts = discover_lan_capabilities_on(
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, CE_DISC_MCAST_PORT),
+            true,
+            capability,
+            Duration::from_millis(120),
+            Some(trusted_keys),
+        );
+        for adv in lan_adverts {
+            let ep = adv.door_addr.trim().to_string();
+            if !ep.is_empty() && !eps.contains(&ep) {
+                eps.push(ep);
+            }
+        }
+
+        // 2. cell.registry v3 FindCap (all 7 FindCapReq fields; fail-closed signature + trust verification)
+        if let Some(cap) = capability {
+            let req = serde_json::json!({
+                "cap": cap,
+                "ce_uri": "",
+                "org": "",
+                "min_ram_mb": 0,
+                "min_vram_mb": 0,
+                "region": "",
+                "limit": 32
+            })
+            .to_string();
+            if let Ok(o) = std::process::Command::new("ce")
+                .args(["cell", "call", "cell.registry", "FindCap", &req])
+                .output()
+            {
+                if o.status.success() {
+                    let now = now_secs();
+                    for ep in parse_registry_find_cap(&String::from_utf8_lossy(&o.stdout), trusted_keys, now) {
+                        if !eps.contains(&ep) {
+                            eps.push(ep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. ce-scale mesh fallback
+    if let Ok(o) = std::process::Command::new("ce-scale").arg("status").output() {
+        if o.status.success() {
             let json = String::from_utf8_lossy(&o.stdout);
-            let mut eps = Vec::new();
             if let Some(cap) = capability {
                 for ep in parse_scale_capability_serves(&json, cap) {
                     if !eps.contains(&ep) {
@@ -571,10 +1045,9 @@ pub fn discover_peers(port: Option<u16>, capability: Option<&str>) -> Vec<String
                     eps.push(ep);
                 }
             }
-            eps
         }
-        _ => Vec::new(),
     }
+    eps
 }
 
 /// Try `explicit` endpoints first, then discovered ones, until `call` succeeds. Returns the winning endpoint.

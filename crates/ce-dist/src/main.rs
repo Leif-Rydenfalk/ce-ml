@@ -15,8 +15,54 @@ mod secure;
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const MAX_INFLIGHT_CONNS: usize = 64;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_ce_disc_beacon(cap: String, ce_uri: String, door_addr: String, model: String) {
+    let Ok(sk) = secure::load_or_create_key() else {
+        return;
+    };
+    let node_name = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "ce-ml-node".to_string());
+    let build_adv = move || {
+        let mut adv = secure::ShardNodeCapability {
+            node_id: String::new(),
+            node_name: node_name.clone(),
+            model: model.clone(),
+            cap: cap.clone(),
+            ce_uri: ce_uri.clone(),
+            door_addr: door_addr.clone(),
+            org_tags: Vec::new(),
+            ram_free_mb: 0,
+            vram_free_mb: 0,
+            load_pct: 0,
+            rtt_ms: 0,
+            region: "lan".into(),
+            meta_json: "{}".into(),
+            ts_unix: secure::now_secs(),
+            ttl_s: 60,
+            sig_hex: String::new(),
+        };
+        adv.sign(&sk);
+        adv
+    };
+    let _ = secure::broadcast_capability(&build_adv());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(15));
+        let _ = secure::broadcast_capability(&build_adv());
+    });
+}
 
 use ce_infer::{BpeTokenizer, ChatMessage, ChatTemplate, Tokenizer, DEFAULT_SPECIAL_TOKENS};
 use ce_nn::{Module, TransformerConfig, TransformerLM, VarMap};
@@ -413,19 +459,33 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
 
     let listener = TcpListener::bind(&addr)?;
     let bound = listener.local_addr()?;
+    let adv_addr = secure::resolve_advertise_addr(bound, &parse_str(args, "--advertise-addr", ""));
+    spawn_ce_disc_beacon(
+        "compute.llm.coordinator".into(),
+        "ce://llm/coordinator".into(),
+        adv_addr,
+        "alice-diloco".into(),
+    );
     println!("========================================================================");
     println!("  ALICE-Train DiLoCo Coordinator Ready on {bound} (cap: ce://llm/coordinator)");
     println!("  Model  : TransformerLM ({n_params} params | d={d_model} L={n_layers})");
     println!(
-        "  Quorum : {quorum} distinct Ed25519 keys/round | Trusted: {} keys | CORS disabled",
+        "  Quorum : {quorum} distinct Ed25519 keys/round | Trusted: {} keys | CE-DISC-1 active",
         auth.trusted_len()
     );
     println!("========================================================================");
 
+    let inflight = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
+        if inflight.fetch_add(1, Ordering::AcqRel) >= MAX_INFLIGHT_CONNS {
+            inflight.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
+        let guard = ConnGuard(Arc::clone(&inflight));
         let st = Arc::clone(&state);
         let auth_c = Arc::clone(&auth);
         std::thread::spawn(move || {
+            let _g = guard;
             secure::serve_conn(stream, &auth_c, |req, pk| handle_coordinator_req(req, pk, &st));
         });
 
@@ -450,11 +510,11 @@ fn cmd_worker(args: &[String]) -> Result<()> {
         &explicit_host,
         "CE_DIST_COORDINATORS",
         coord_port,
-        "ce-ml.coordinator",
+        "compute.llm.coordinator",
     );
     if candidates.is_empty() {
         return Err(TensorError::InvalidArg(
-            "no coordinator peers discovered via `ce-scale status` and no --host / CE_DIST_COORDINATORS provided".into(),
+            "no coordinator peers discovered via CE-DISC-1 / cell.registry / ce-scale and no --host / CE_DIST_COORDINATORS provided".into(),
         ));
     }
     let sk = secure::load_or_create_key().map_err(TensorError::InvalidArg)?;
@@ -700,19 +760,38 @@ fn cmd_stage1(args: &[String]) -> Result<()> {
 
     let cfg = alice_model_config(1024, d_model, n_layers);
     let vm = VarMap::with_seed(device.clone(), 99);
-    let model = TransformerLM::new(cfg, vm.builder())?;
+    let model = Arc::new(TransformerLM::new(cfg, vm.builder())?);
 
     let listener = TcpListener::bind(&addr)?;
     let bound = listener.local_addr()?;
+    let adv_addr = secure::resolve_advertise_addr(bound, &parse_str(args, "--advertise-addr", ""));
+    spawn_ce_disc_beacon(
+        "compute.llm.shard".into(),
+        "ce://llm/stage1".into(),
+        adv_addr,
+        "alice-stage1".into(),
+    );
     println!("========================================================================");
     println!("  ALICE-Run Pipeline Stage 1 Server Ready on {bound} (cap: ce://llm/stage1)");
     println!("  Device: {} | Owns Layers {split}..{n_layers} + LM Head (d={d_model})", device.name());
-    println!("  Auth  : Ed25519 ce-cap enforced | CORS disabled | Per-request isolation");
+    println!("  Auth  : Ed25519 ce-cap enforced | CE-DISC-1 broadcast active | Bounded concurrency");
     println!("========================================================================");
 
+    let inflight = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
-        secure::serve_conn(stream, &auth, |req, _pk| {
-            handle_stage1_req(req, &model, split, n_layers, d_model, &device)
+        if inflight.fetch_add(1, Ordering::AcqRel) >= MAX_INFLIGHT_CONNS {
+            inflight.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
+        let guard = ConnGuard(Arc::clone(&inflight));
+        let auth_c = Arc::clone(&auth);
+        let model_c = Arc::clone(&model);
+        let dev_c = device.clone();
+        std::thread::spawn(move || {
+            let _g = guard;
+            secure::serve_conn(stream, &auth_c, |req, _pk| {
+                handle_stage1_req(req, &model_c, split, n_layers, d_model, &dev_c)
+            });
         });
     }
     Ok(())
@@ -726,11 +805,11 @@ fn cmd_stage0(args: &[String]) -> Result<()> {
         &explicit_peers,
         "CE_DIST_STAGE1_PEERS",
         stage1_port,
-        "ce-ml.stage1",
+        "compute.llm.shard",
     );
     if candidates.is_empty() {
         return Err(TensorError::InvalidArg(
-            "no stage1 peers discovered via `ce-scale status` and no --stage1 / CE_DIST_STAGE1_PEERS provided".into(),
+            "no stage1 peers discovered via CE-DISC-1 / cell.registry / ce-scale and no --stage1 / CE_DIST_STAGE1_PEERS provided".into(),
         ));
     }
     let sk = secure::load_or_create_key().map_err(TensorError::InvalidArg)?;
@@ -1018,7 +1097,7 @@ fn cmd_keygen() -> Result<()> {
 fn cmd_discover(args: &[String]) -> Result<()> {
     let port_raw = parse_usize(args, "--port", 0);
     let port = if port_raw > 0 { Some(port_raw as u16) } else { None };
-    let cap = parse_str(args, "--cap", "ce-ml.stage1");
+    let cap = parse_str(args, "--cap", "compute.llm.shard");
     let peers = secure::discover_peers(port, Some(&cap));
     println!("Discovered {} emergent ce-scale endpoints (cap={cap}):", peers.len());
     for p in peers {
@@ -1048,8 +1127,8 @@ fn main() {
         _ => {
             eprintln!("ce-dist — Project ALICE Distributed Training & Pipeline Inference over ce-net");
             eprintln!("  ce-dist keygen      (create/print Ed25519 keypair for ce-cap RPC auth)");
-            eprintln!("  ce-dist discover    [--cap ce-ml.stage1] [--port N] (list emergent ce-scale cluster peers)");
-            eprintln!("  ce-dist qwen4-plan  [--layers 40] [--cap ce-ml.stage1] (emergent Qwen 4 35B-A3B sharding)");
+            eprintln!("  ce-dist discover    [--cap compute.llm.shard] [--port N] (list emergent ce-scale cluster peers)");
+            eprintln!("  ce-dist qwen4-plan  [--layers 40] [--cap compute.llm.shard] (emergent Qwen 4 35B-A3B sharding)");
             eprintln!("  ce-dist bench-gguf  --gguf PATH [--device cpu|gpu|hybrid] [--ngl N] [--prompt 8] [--gen 16]");
             eprintln!("  ce-dist bench-qwen4-a3b [--quant q4_k|q8_0] [--device cpu|gpu|hybrid] [--ngl 40] [--tokens 12]");
             eprintln!("  ce-dist coordinator [--addr 0.0.0.0:0] [--d-model 192] [--layers 4] [--quorum 2] [--trusted-keys HEX,...]");

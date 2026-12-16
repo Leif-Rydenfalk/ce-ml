@@ -83,7 +83,7 @@ pub fn process_rss_mb() -> (f64, f64) {
 pub fn cmd_qwen4_plan(args: &[String]) -> Result<()> {
     let port_raw = parse_usize(args, "--port", 0);
     let port = if port_raw > 0 { Some(port_raw as u16) } else { None };
-    let cap = parse_str(args, "--cap", "ce-ml.stage1");
+    let cap = parse_str(args, "--cap", "compute.llm.shard");
     let mut cfg = Qwen4MoeConfig::qwen4_35b_a3b();
     let layers = parse_usize(args, "--layers", cfg.n_layers);
     cfg.n_layers = layers;

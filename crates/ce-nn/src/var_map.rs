@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -298,6 +298,8 @@ impl VarMap {
             )));
         }
         let map = self.params.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen_names: HashSet<String> = HashSet::with_capacity(count.min(1024));
+        let mut staged: Vec<(&Tensor, RawTensor)> = Vec::new();
 
         for _ in 0..count {
             let name_len = read_u32(&mut r)? as usize;
@@ -310,6 +312,11 @@ impl VarMap {
             r.read_exact(&mut name_bytes)?;
             let name = String::from_utf8(name_bytes)
                 .map_err(|e| TensorError::InvalidArg(format!("invalid utf8 tensor name: {e}")))?;
+            if !seen_names.insert(name.clone()) {
+                return Err(TensorError::InvalidArg(format!(
+                    "checkpoint duplicate tensor name `{name}`"
+                )));
+            }
 
             let rank = read_u32(&mut r)? as usize;
             if rank > MAX_CEML_RANK || rank.saturating_mul(8) > remaining(&r) {
@@ -321,6 +328,11 @@ impl VarMap {
             for _ in 0..rank {
                 let d = usize::try_from(read_u64(&mut r)?)
                     .map_err(|_| TensorError::InvalidArg("checkpoint dim overflow".into()))?;
+                if d == 0 {
+                    return Err(TensorError::InvalidArg(format!(
+                        "checkpoint zero dimension in tensor `{name}`"
+                    )));
+                }
                 dims.push(d);
             }
             let shape_numel = dims
@@ -346,30 +358,80 @@ impl VarMap {
                 )));
             }
             let shape = Shape::new(dims);
-            let mut raw_bytes = vec![0u8; byte_len];
-            r.read_exact(&mut raw_bytes)?;
-            let mut floats = Vec::with_capacity(numel);
-            for chunk in raw_bytes.chunks_exact(4) {
-                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if !v.is_finite() {
-                    return Err(TensorError::InvalidArg(format!(
-                        "checkpoint tensor `{name}` contains non-finite float"
-                    )));
-                }
-                floats.push(v);
-            }
-
+            // Zero-copy slice directly from `bytes` (avoids 2x peak memory allocation).
+            let pos = r.position() as usize;
+            let end = pos
+                .checked_add(byte_len)
+                .ok_or_else(|| TensorError::InvalidArg("checkpoint offset overflow".into()))?;
+            let raw_slice = bytes.get(pos..end).ok_or_else(|| {
+                TensorError::InvalidArg(format!(
+                    "checkpoint tensor `{name}` truncated (need {byte_len} bytes)"
+                ))
+            })?;
+            r.set_position(end as u64);
             if let Some(param) = map.get(&name) {
+                let expected_shape = param.shape();
+                if expected_shape != shape {
+                    return Err(TensorError::ShapeMismatch {
+                        expected: expected_shape.to_string(),
+                        got: shape.to_string(),
+                    });
+                }
+                let mut floats = Vec::with_capacity(numel);
+                for chunk in raw_slice.chunks_exact(4) {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if !v.is_finite() {
+                        return Err(TensorError::InvalidArg(format!(
+                            "checkpoint tensor `{name}` contains non-finite float"
+                        )));
+                    }
+                    floats.push(v);
+                }
                 let raw = RawTensor::from_vec(floats, shape, &self.device)?;
-                param.set_data(raw)?;
+                staged.push((param, raw));
+            } else {
+                // Validate finiteness in-place with zero heap allocation for unmatched tensors.
+                for chunk in raw_slice.chunks_exact(4) {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if !v.is_finite() {
+                        return Err(TensorError::InvalidArg(format!(
+                            "checkpoint tensor `{name}` contains non-finite float"
+                        )));
+                    }
+                }
             }
+        }
+        // Commit all validated tensors atomically after entire file passes verification.
+        for (param, raw) in staged {
+            param.set_data(raw)?;
         }
         Ok(metadata)
     }
 
     /// Load parameter tensors from a `.ceml` checkpoint file into matching parameters.
+    /// Opens the file once (no TOCTOU), rejects non-regular files, and caps read at 4 GiB.
     pub fn load<P: AsRef<Path>>(&self, path: P) -> Result<serde_json::Value> {
-        let bytes = std::fs::read(path)?;
+        const MAX_CEML_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(TensorError::InvalidArg(
+                "checkpoint path must be a regular file".into(),
+            ));
+        }
+        if meta.len() > MAX_CEML_FILE_BYTES {
+            return Err(TensorError::InvalidArg(format!(
+                "checkpoint file size {} exceeds limit {MAX_CEML_FILE_BYTES}",
+                meta.len()
+            )));
+        }
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024 * 1024));
+        file.take(MAX_CEML_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CEML_FILE_BYTES {
+            return Err(TensorError::InvalidArg(format!(
+                "checkpoint file grew past limit {MAX_CEML_FILE_BYTES}"
+            )));
+        }
         self.load_bytes(&bytes)
     }
 
@@ -402,7 +464,13 @@ impl VarMap {
     pub fn read_metadata<P: AsRef<Path>>(path: P) -> Result<serde_json::Value> {
         const MAX_CEML_META_BYTES: usize = 16 * 1024 * 1024;
         let file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(TensorError::InvalidArg(
+                "checkpoint path must be a regular file".into(),
+            ));
+        }
+        let file_len = meta.len();
         let mut r = BufReader::new(file);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -540,5 +608,77 @@ mod rt31_tests {
         nan_ckpt.extend_from_slice(&1.0f32.to_le_bytes());
         nan_ckpt.extend_from_slice(&f32::NAN.to_le_bytes());
         assert!(vm.load_bytes(&nan_ckpt).is_err());
+
+        // 6. Zero-dimension tensor (`dims = [0, 1024]`, `numel = 0`) must be rejected
+        let mut zero_dim = Vec::new();
+        zero_dim.extend_from_slice(CHECKPOINT_MAGIC);
+        zero_dim.extend_from_slice(&2u64.to_le_bytes());
+        zero_dim.extend_from_slice(b"{}");
+        zero_dim.extend_from_slice(&1u64.to_le_bytes());
+        zero_dim.extend_from_slice(&1u32.to_le_bytes());
+        zero_dim.push(b'w');
+        zero_dim.extend_from_slice(&2u32.to_le_bytes());
+        zero_dim.extend_from_slice(&0u64.to_le_bytes());
+        zero_dim.extend_from_slice(&1024u64.to_le_bytes());
+        zero_dim.extend_from_slice(&0u64.to_le_bytes());
+        assert!(vm.load_bytes(&zero_dim).is_err());
+
+        // 7. +Inf weight must be rejected
+        let mut inf_ckpt = Vec::new();
+        inf_ckpt.extend_from_slice(CHECKPOINT_MAGIC);
+        inf_ckpt.extend_from_slice(&2u64.to_le_bytes());
+        inf_ckpt.extend_from_slice(b"{}");
+        inf_ckpt.extend_from_slice(&1u64.to_le_bytes());
+        inf_ckpt.extend_from_slice(&1u32.to_le_bytes());
+        inf_ckpt.push(b'w');
+        inf_ckpt.extend_from_slice(&1u32.to_le_bytes());
+        inf_ckpt.extend_from_slice(&1u64.to_le_bytes());
+        inf_ckpt.extend_from_slice(&1u64.to_le_bytes());
+        inf_ckpt.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(vm.load_bytes(&inf_ckpt).is_err());
+
+        // 8. Valid checkpoint round-trip succeeds cleanly
+        let vm_ok = VarMap::with_seed(Device::Cpu, 7);
+        let p = vm_ok
+            .get_or_init("layer.w", Shape::new(vec![2, 2]), Init::Constant(1.25))
+            .unwrap();
+        let saved = vm_ok.save_bytes(&serde_json::json!({"ok": true})).unwrap();
+        let vm_reload = VarMap::with_seed(Device::Cpu, 99);
+        let p2 = vm_reload
+            .get_or_init("layer.w", Shape::new(vec![2, 2]), Init::Zeros)
+            .unwrap();
+        let meta = vm_reload.load_bytes(&saved).unwrap();
+        assert_eq!(meta["ok"], true);
+        assert_eq!(p.to_vec().unwrap(), p2.to_vec().unwrap());
+
+        // 9. Atomicity: a NaN in tensor #2 MUST NOT partially mutate tensor #1!
+        let vm_atom = VarMap::with_seed(Device::Cpu, 11);
+        let p_a = vm_atom
+            .get_or_init("a", Shape::new(vec![1]), Init::Constant(42.0))
+            .unwrap();
+        let _p_b = vm_atom
+            .get_or_init("b", Shape::new(vec![1]), Init::Constant(7.0))
+            .unwrap();
+        let mut partial_bad = Vec::new();
+        partial_bad.extend_from_slice(CHECKPOINT_MAGIC);
+        partial_bad.extend_from_slice(&2u64.to_le_bytes());
+        partial_bad.extend_from_slice(b"{}");
+        partial_bad.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors
+        // Tensor 1 ("a") is valid with new value 99.0
+        partial_bad.extend_from_slice(&1u32.to_le_bytes());
+        partial_bad.push(b'a');
+        partial_bad.extend_from_slice(&1u32.to_le_bytes());
+        partial_bad.extend_from_slice(&1u64.to_le_bytes());
+        partial_bad.extend_from_slice(&1u64.to_le_bytes());
+        partial_bad.extend_from_slice(&99.0f32.to_le_bytes());
+        // Tensor 2 ("b") is NaN -> whole load must fail without mutating "a"!
+        partial_bad.extend_from_slice(&1u32.to_le_bytes());
+        partial_bad.push(b'b');
+        partial_bad.extend_from_slice(&1u32.to_le_bytes());
+        partial_bad.extend_from_slice(&1u64.to_le_bytes());
+        partial_bad.extend_from_slice(&1u64.to_le_bytes());
+        partial_bad.extend_from_slice(&f32::NAN.to_le_bytes());
+        assert!(vm_atom.load_bytes(&partial_bad).is_err());
+        assert_eq!(p_a.to_vec().unwrap(), vec![42.0], "tensor `a` must stay uncorrupted on atomic rollback");
     }
 }

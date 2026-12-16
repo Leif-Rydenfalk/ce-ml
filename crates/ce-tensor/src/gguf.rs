@@ -49,6 +49,9 @@ impl MmapFile {
         use std::os::unix::io::AsRawFd;
         let file = std::fs::File::open(path.as_ref())?;
         let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(TensorError::InvalidArg("GGUF path must be a regular file".into()));
+        }
         let len = usize::try_from(meta.len())
             .map_err(|_| TensorError::InvalidArg("file too large for address space".into()))?;
         if len == 0 {
@@ -324,8 +327,14 @@ impl<'a> SliceReader<'a> {
         Ok(f64::from_bits(self.u64()?))
     }
     fn string(&mut self) -> Result<String> {
+        const MAX_GGUF_STR_LEN: usize = 16 * 1024 * 1024;
         let n = usize::try_from(self.u64()?)
             .map_err(|_| TensorError::InvalidArg("GGUF string len overflow".into()))?;
+        if n > MAX_GGUF_STR_LEN {
+            return Err(TensorError::InvalidArg(format!(
+                "GGUF string length {n} exceeds limit {MAX_GGUF_STR_LEN}"
+            )));
+        }
         let b = self.take(n)?;
         Ok(String::from_utf8_lossy(b).into_owned())
     }
@@ -351,6 +360,12 @@ impl<'a> SliceReader<'a> {
                 let cnt = self.u64()?;
                 match et {
                     8 => {
+                        const MAX_GGUF_ARRAY_LEN: u64 = 4_194_304;
+                        if cnt > MAX_GGUF_ARRAY_LEN {
+                            return Err(TensorError::InvalidArg(format!(
+                                "GGUF string array length {cnt} exceeds limit {MAX_GGUF_ARRAY_LEN}"
+                            )));
+                        }
                         for _ in 0..cnt {
                             self.skip_string()?;
                         }
@@ -480,6 +495,13 @@ impl GgufFile {
             let tt = GgmlType::from_u32(r.u32()?)?;
             let rel_offset = usize::try_from(r.u64()?)
                 .map_err(|_| TensorError::InvalidArg("GGUF tensor offset overflow".into()))?;
+            let bs = tt.block_size();
+            if dims[0] % bs != 0 {
+                return Err(TensorError::InvalidArg(format!(
+                    "GGUF tensor `{name}` inner dim {} not divisible by {tt:?} block size {bs}",
+                    dims[0]
+                )));
+            }
             let numel: usize = dims
                 .iter()
                 .try_fold(1usize, |acc, &d| acc.checked_mul(d))
@@ -513,6 +535,11 @@ impl GgufFile {
                 return Err(TensorError::InvalidArg(format!(
                     "GGUF tensor `{name}` out of bounds ({end} > {})",
                     buf.len()
+                )));
+            }
+            if tensors.contains_key(&name) {
+                return Err(TensorError::InvalidArg(format!(
+                    "duplicate GGUF tensor name `{name}`"
                 )));
             }
             tensors.insert(
@@ -1563,7 +1590,7 @@ mod tests {
         push_str(&mut g1, "general.alignment");
         g1.extend_from_slice(&10u32.to_le_bytes()); // U64
         g1.extend_from_slice(&u64::MAX.to_le_bytes());
-        let p1 = tmp_dir.join("rt31_bad_align_max.gguf");
+        let p1 = tmp_dir.join(format!("rt31_bad_align_max_{}.gguf", std::process::id()));
         std::fs::write(&p1, &g1).unwrap();
         assert!(GgufFile::open_mmap(&p1).is_err());
         let _ = std::fs::remove_file(&p1);
@@ -1581,9 +1608,61 @@ mod tests {
         g2.extend_from_slice(&0u32.to_le_bytes()); // F32
         g2.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
         g2.resize(g2.len() + 64, 0);
-        let p2 = tmp_dir.join("rt31_zero_dim.gguf");
+        let p2 = tmp_dir.join(format!("rt31_zero_dim_{}.gguf", std::process::id()));
         std::fs::write(&p2, &g2).unwrap();
         assert!(GgufFile::open_mmap(&p2).is_err());
         let _ = std::fs::remove_file(&p2);
+
+        // 3. Non-power-of-two general.alignment = 48 must be rejected
+        let mut g3 = Vec::new();
+        g3.extend_from_slice(b"GGUF");
+        g3.extend_from_slice(&3u32.to_le_bytes());
+        g3.extend_from_slice(&0u64.to_le_bytes());
+        g3.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut g3, "general.alignment");
+        g3.extend_from_slice(&4u32.to_le_bytes()); // U32
+        g3.extend_from_slice(&48u32.to_le_bytes());
+        g3.resize(128, 0);
+        let p3 = tmp_dir.join(format!("rt31_non_pow2_align_{}.gguf", std::process::id()));
+        std::fs::write(&p3, &g3).unwrap();
+        assert!(GgufFile::open_mmap(&p3).is_err());
+        let _ = std::fs::remove_file(&p3);
+
+        // 4. Quantized Q4_0 with dims = [16, 2] (numel=32, but inner dim 16 % 32 != 0) must be rejected
+        let mut g4 = Vec::new();
+        g4.extend_from_slice(b"GGUF");
+        g4.extend_from_slice(&3u32.to_le_bytes());
+        g4.extend_from_slice(&1u64.to_le_bytes());
+        g4.extend_from_slice(&0u64.to_le_bytes());
+        push_str(&mut g4, "misaligned.q4");
+        g4.extend_from_slice(&2u32.to_le_bytes());
+        g4.extend_from_slice(&16u64.to_le_bytes());
+        g4.extend_from_slice(&2u64.to_le_bytes());
+        g4.extend_from_slice(&2u32.to_le_bytes()); // Q4_0 (block_size=32)
+        g4.extend_from_slice(&0u64.to_le_bytes());
+        g4.resize(256, 0);
+        let p4 = tmp_dir.join(format!("rt31_q4_misaligned_row_{}.gguf", std::process::id()));
+        std::fs::write(&p4, &g4).unwrap();
+        assert!(GgufFile::open_mmap(&p4).is_err());
+        let _ = std::fs::remove_file(&p4);
+
+        // 5. Duplicate tensor name must be rejected
+        let mut g5 = Vec::new();
+        g5.extend_from_slice(b"GGUF");
+        g5.extend_from_slice(&3u32.to_le_bytes());
+        g5.extend_from_slice(&2u64.to_le_bytes());
+        g5.extend_from_slice(&0u64.to_le_bytes());
+        for _ in 0..2 {
+            push_str(&mut g5, "dup.weight");
+            g5.extend_from_slice(&1u32.to_le_bytes());
+            g5.extend_from_slice(&4u64.to_le_bytes());
+            g5.extend_from_slice(&0u32.to_le_bytes()); // F32
+            g5.extend_from_slice(&0u64.to_le_bytes());
+        }
+        g5.resize(256, 0);
+        let p5 = tmp_dir.join(format!("rt31_dup_tensor_{}.gguf", std::process::id()));
+        std::fs::write(&p5, &g5).unwrap();
+        assert!(GgufFile::open_mmap(&p5).is_err());
+        let _ = std::fs::remove_file(&p5);
     }
 }

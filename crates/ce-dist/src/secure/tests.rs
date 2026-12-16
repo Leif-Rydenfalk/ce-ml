@@ -516,3 +516,220 @@ fn rt31_capability_discovery_has_zero_hardcoded_ports() {
     let eps = parse_scale_capability_serves(&status, "ce-ml.stage1");
     assert_eq!(eps, vec![ep_a]);
 }
+
+#[test]
+fn rt31_replay_cache_monotonic_o1_under_adversarial_skew() {
+    let sk = test_key(0x78);
+    let auth = Auth::with_replay_cap([*sk.verifying_key().as_bytes()], 3).unwrap();
+    let base_now = 1_800_000_000u64;
+
+    let make_req = |ts: u64, nonce: &str| {
+        let headers: Vec<(String, String)> =
+            sign_request_with(&sk, "GET", "/api/alice/status", b"", ts, nonce)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+        HttpReq {
+            method: "GET".into(),
+            path: "/api/alice/status".into(),
+            headers,
+            body: Vec::new(),
+        }
+    };
+
+    // First request has max future skew (+MAX_SKEW_SECS); next two have max past skew (-MAX_SKEW_SECS).
+    assert!(auth.verify(&make_req(base_now + MAX_SKEW_SECS, "aa11000000000001"), base_now).is_ok());
+    assert!(auth.verify(&make_req(base_now - MAX_SKEW_SECS, "aa11000000000002"), base_now).is_ok());
+    assert!(auth.verify(&make_req(base_now - MAX_SKEW_SECS, "aa11000000000003"), base_now).is_ok());
+
+    // At hard cap -> strict O(1) RateLimited without O(N) retain scan.
+    assert_eq!(
+        auth.verify(&make_req(base_now, "aa11000000000004"), base_now),
+        Err(AuthErr::RateLimited)
+    );
+    // Replaying an existing nonce still returns Replay (not RateLimited).
+    assert_eq!(
+        auth.verify(&make_req(base_now + MAX_SKEW_SECS, "aa11000000000001"), base_now),
+        Err(AuthErr::Replay)
+    );
+
+    // After 2 * MAX_SKEW_SECS + 1, front monotonic entry evicts in O(1) even though entry #1 had +60s ts!
+    let later = base_now + 2 * MAX_SKEW_SECS + 1;
+    assert!(auth.verify(&make_req(later, "aa11000000000005"), later).is_ok());
+}
+
+#[test]
+fn rt31_per_key_replay_quota_prevents_cross_peer_starvation() {
+    let sk1 = test_key(0x79);
+    let sk2 = test_key(0x7a);
+    let auth = Auth::with_replay_limits(
+        [*sk1.verifying_key().as_bytes(), *sk2.verifying_key().as_bytes()],
+        6,
+        2, // each key limited to 2 in-window nonces
+    )
+    .unwrap();
+    let base_now = 1_800_000_000u64;
+
+    let make_req = |sk: &SigningKey, ts: u64, nonce: &str| {
+        let headers: Vec<(String, String)> =
+            sign_request_with(sk, "GET", "/api/alice/status", b"", ts, nonce)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+        HttpReq {
+            method: "GET".into(),
+            path: "/api/alice/status".into(),
+            headers,
+            body: Vec::new(),
+        }
+    };
+
+    // Noisy peer sk1 fills its per-key quota (2).
+    assert!(auth.verify(&make_req(&sk1, base_now, "f100000000000001"), base_now).is_ok());
+    assert!(auth.verify(&make_req(&sk1, base_now, "f100000000000002"), base_now).is_ok());
+    assert_eq!(
+        auth.verify(&make_req(&sk1, base_now, "f100000000000003"), base_now),
+        Err(AuthErr::RateLimited)
+    );
+
+    // Honest peer sk2 MUST still succeed (cannot be starved by sk1!).
+    assert!(auth.verify(&make_req(&sk2, base_now, "f200000000000001"), base_now).is_ok());
+    assert!(auth.verify(&make_req(&sk2, base_now, "f200000000000002"), base_now).is_ok());
+
+    // Advance past window to evict old entries, then simulate backward NTP clock jump:
+    // replaying old timestamp MUST fail with Stale (monotonic t0 floor).
+    let later = base_now + 2 * MAX_SKEW_SECS + 10;
+    assert!(auth.verify(&make_req(&sk1, later, "f100000000000004"), later).is_ok());
+    assert_eq!(
+        auth.verify(&make_req(&sk1, base_now, "f100000000000001"), base_now),
+        Err(AuthErr::Stale)
+    );
+}
+
+#[test]
+fn rt31_ce_disc_1_signed_udp_capability_roundtrip_and_fail_closed() {
+    let sk_good = test_key(0x81);
+    let sk_good2 = test_key(0x83);
+    let sk_evil = test_key(0x82);
+    let mut trusted = std::collections::HashSet::new();
+    trusted.insert(*sk_good.verifying_key().as_bytes());
+    trusted.insert(*sk_good2.verifying_key().as_bytes());
+
+    // Bind UDP socket ONCE and hand it directly to listener thread (zero drop-rebind race!).
+    let bound_sock = bind_reusable_udp(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let listen_addr = match bound_sock.local_addr().unwrap() {
+        std::net::SocketAddr::V4(v4) => v4,
+        _ => panic!("expected v4"),
+    };
+
+    let trusted_bg = trusted.clone();
+    let handle = std::thread::spawn(move || {
+        discover_lan_capabilities_on_sock(
+            bound_sock,
+            false,
+            Some("compute.llm.shard"),
+            Duration::from_millis(250),
+            Some(&trusted_bg),
+        )
+    });
+
+    // 1. Untrusted key advert MUST be rejected fail-closed.
+    let mut evil_adv = ShardNodeCapability {
+        node_id: String::new(),
+        node_name: "evil".into(),
+        model: "qwen4-35b-a3b".into(),
+        cap: "compute.llm.shard".into(),
+        ce_uri: "cell://llm/qwen4-35b-a3b".into(),
+        door_addr: "127.0.0.1:41111".into(),
+        org_tags: vec![],
+        ram_free_mb: 16384,
+        vram_free_mb: 6144,
+        load_pct: 5,
+        rtt_ms: 1,
+        region: String::new(),
+        meta_json: String::new(),
+        ts_unix: now_secs(),
+        ttl_s: 60,
+        sig_hex: String::new(),
+    };
+    evil_adv.sign(&sk_evil);
+    let _ = broadcast_capability_to(&evil_adv, listen_addr);
+
+    // 2. Trusted key advert (raw ShardNodeCapability) with empty region/meta_json defaults to "lan"/"{}"
+    //    and legacy `cell://` URI normalizes to `ce://`.
+    let mut good_adv = ShardNodeCapability {
+        node_id: String::new(),
+        node_name: "peer-a".into(),
+        model: "qwen4-35b-a3b".into(),
+        cap: "compute.llm.shard".into(),
+        ce_uri: "cell://llm/qwen4-35b-a3b".into(),
+        door_addr: "127.0.0.1:42222".into(),
+        org_tags: vec!["org-ce".into()],
+        ram_free_mb: 16384,
+        vram_free_mb: 6144,
+        load_pct: 12,
+        rtt_ms: 2,
+        region: String::new(),
+        meta_json: String::new(),
+        ts_unix: now_secs(),
+        ttl_s: 60,
+        sig_hex: String::new(),
+    };
+    good_adv.sign(&sk_good);
+    assert_eq!(good_adv.ce_uri, "ce://llm/qwen4-35b-a3b");
+    assert_eq!(good_adv.region, "lan");
+    assert_eq!(good_adv.meta_json, "{}");
+    broadcast_capability_to(&good_adv, listen_addr).unwrap();
+
+    // 3. Trusted key advert wrapped in `cell.registry` v3 `LanFrame::Advert` envelope MUST also decode!
+    let mut reg_adv = ShardNodeCapability {
+        node_id: String::new(),
+        node_name: "peer-b".into(),
+        model: "qwen4-35b-a3b".into(),
+        cap: "compute.llm.shard".into(),
+        ce_uri: "ce://llm/qwen4-35b-a3b".into(),
+        door_addr: "127.0.0.1:42223".into(),
+        org_tags: vec![],
+        ram_free_mb: 32768,
+        vram_free_mb: 0,
+        load_pct: 10,
+        rtt_ms: 3,
+        region: "lan".into(),
+        meta_json: "{}".into(),
+        ts_unix: now_secs(),
+        ttl_s: 60,
+        sig_hex: String::new(),
+    };
+    reg_adv.sign(&sk_good2);
+    let lan_frame = serde_json::json!({"frame": "Advert", "data": reg_adv}).to_string();
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender.send_to(lan_frame.as_bytes(), listen_addr).unwrap();
+
+    // 4. Reject tampered door_addr, pipe-delimiter injection, and unspecified 0.0.0.0:<port>.
+    let mut tampered = good_adv.clone();
+    tampered.door_addr = "127.0.0.1:49999".into();
+    assert_eq!(tampered.verify(Some(&trusted), now_secs()), Err(AuthErr::BadSignature));
+
+    let mut pipe_inj = good_adv.clone();
+    pipe_inj.node_name = "bad|name".into();
+    pipe_inj.sign(&sk_good);
+    assert_eq!(pipe_inj.verify(Some(&trusted), now_secs()), Err(AuthErr::Malformed));
+
+    let mut unspec = good_adv.clone();
+    unspec.door_addr = "0.0.0.0:42222".into();
+    unspec.sign(&sk_good);
+    assert_eq!(unspec.verify(Some(&trusted), now_secs()), Err(AuthErr::Malformed));
+
+    // 5. parse_registry_find_cap MUST reject untrusted/tampered adverts and return only verified ones.
+    let reg_json = serde_json::json!([evil_adv, tampered, good_adv]).to_string();
+    assert_eq!(
+        parse_registry_find_cap(&reg_json, &trusted, now_secs()),
+        vec!["127.0.0.1:42222".to_string()]
+    );
+
+    let mut found = handle.join().unwrap();
+    found.sort_by(|a, b| a.door_addr.cmp(&b.door_addr));
+    assert_eq!(found.len(), 2, "both raw ShardNodeCapability and LanFrame::Advert must survive: {found:?}");
+    assert_eq!(found[0].door_addr, "127.0.0.1:42222");
+    assert_eq!(found[1].door_addr, "127.0.0.1:42223");
+}

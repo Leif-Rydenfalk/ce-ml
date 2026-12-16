@@ -1,0 +1,42 @@
+{
+  "schema": "ce.dotcell/dna/1",
+  "id": "ce.ml",
+  "version": "0.1.0",
+  "kind": "service",
+  "runtime": "rust-ce-ml",
+  "emergent_discovery": true,
+  "canonical_uris": [
+    "ce://llm/auto",
+    "ce://llm/qwen4-35b-a3b",
+    "ce://llm/coordinator",
+    "ce://llm/stage1"
+  ],
+  "capabilities": {
+    "provides": [
+      "ai.llm.infer@1",
+      "ai.llm.qwen4-35b",
+      "compute.llm.shard",
+      "compute.llm.coordinator",
+      "ce-ml.stage1",
+      "ce-ml.coordinator"
+    ],
+    "requires": [
+      "cell.registry@3"
+    ],
+    "optional": [
+      "org.registry@4",
+      "ce.scale"
+    ]
+  },
+  "discovery": {
+    "protocol": "CE-DISC-1",
+    "lan_multicast": "239.77.67.69:47769",
+    "auth": "ed25519",
+    "zero_hardcoded_ports": true
+  },
+  "resource_dna": {
+    "tier": "compute-ml",
+    "zero_hardcoded_endpoints": true
+  },
+  "produced_by": "[neon]"
+}

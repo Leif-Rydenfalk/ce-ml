@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["CE Net"]
+authors = ["ce-net"]
 description = "From-scratch composable Rust ML training and inference libraries for custom Transformer architectures on CPU, Native GPU (Vulkan/Metal/DX12), and WASM WebGPU"
 
 [workspace.dependencies]
