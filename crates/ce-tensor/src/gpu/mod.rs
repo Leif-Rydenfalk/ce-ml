@@ -1,3 +1,4 @@
+pub mod gguf_kernels;
 pub mod kernels;
 pub mod kv_kernels;
 pub mod ops;

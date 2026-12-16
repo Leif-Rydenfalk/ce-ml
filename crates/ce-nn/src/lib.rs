@@ -9,6 +9,7 @@ pub mod kv_sota_impl;
 pub mod layers;
 pub mod mla;
 pub mod module;
+pub mod qwen4_moe;
 pub mod transformer;
 pub mod var_map;
 pub mod yoco_mla;
@@ -27,6 +28,9 @@ pub use mla::{
 pub use module::{
     FnModule, MapOut, Module, ModuleExt, Parallel, PostNorm, PreNorm, Repeat, Residual, Sequential,
     Then,
+};
+pub use qwen4_moe::{
+    Qwen4Ffn, Qwen4KvCache, Qwen4MoeConfig, Qwen4MoeLayer, Qwen4MoeModel, SparseMoeRouter,
 };
 pub use transformer::{TransformerBlock, TransformerConfig, TransformerLM};
 pub use var_map::{Init, VarBuilder, VarMap};

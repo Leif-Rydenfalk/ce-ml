@@ -12,3 +12,5 @@ ce-train.workspace = true
 ce-infer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true

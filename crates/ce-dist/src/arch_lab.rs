@@ -62,6 +62,10 @@ pub struct WifiTcpLink {
     pub physics: WifiPhysics,
 }
 
+pub const MAX_WIFI_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ST_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ST_TENSOR_BYTES: usize = 1024 * 1024 * 1024;
+
 impl WifiTcpLink {
     pub fn spawn(physics: WifiPhysics) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -72,12 +76,18 @@ impl WifiTcpLink {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                 thread::spawn(move || {
                     let mut s = stream;
                     let mut hdr = [0u8; 4];
                     while s.read_exact(&mut hdr).is_ok() {
                         let len = u32::from_le_bytes(hdr) as usize;
-                        let mut buf = vec![0u8; len.min(4 * 1024 * 1024)];
+                        if len > MAX_WIFI_FRAME_BYTES {
+                            // Reject oversized frames without desynchronizing or OOMing.
+                            break;
+                        }
+                        let mut buf = vec![0u8; len];
                         if s.read_exact(&mut buf).is_err() {
                             break;
                         }
@@ -431,28 +441,54 @@ struct HfCfg {
 fn def_eps() -> f32 { 1e-5 }
 
 fn read_st_f32(file: &mut File, data_start: u64, meta: &StMeta) -> Result<Vec<f32>> {
-    let byte_len = meta.data_offsets[1] - meta.data_offsets[0];
-    file.seek(SeekFrom::Start(data_start + meta.data_offsets[0] as u64))?;
+    let byte_len = meta
+        .data_offsets[1]
+        .checked_sub(meta.data_offsets[0])
+        .ok_or_else(|| TensorError::InvalidArg("safetensors data_offsets underflow".into()))?;
+    if byte_len > MAX_ST_TENSOR_BYTES {
+        return Err(TensorError::InvalidArg(format!(
+            "safetensors tensor too large: {byte_len} bytes"
+        )));
+    }
+    let seek_pos = data_start
+        .checked_add(meta.data_offsets[0] as u64)
+        .ok_or_else(|| TensorError::InvalidArg("safetensors offset overflow".into()))?;
+    file.seek(SeekFrom::Start(seek_pos))?;
     let mut raw = vec![0u8; byte_len];
     file.read_exact(&mut raw)?;
-    match meta.dtype.as_str() {
+    let out = match meta.dtype.as_str() {
         "BF16" => {
+            if byte_len % 2 != 0 {
+                return Err(TensorError::InvalidArg("odd BF16 tensor byte length".into()));
+            }
             let mut out = Vec::with_capacity(byte_len / 2);
             for ch in raw.chunks_exact(2) {
                 let bits = (u16::from_le_bytes([ch[0], ch[1]]) as u32) << 16;
-                out.push(f32::from_bits(bits));
+                let v = f32::from_bits(bits);
+                if !v.is_finite() {
+                    return Err(TensorError::InvalidArg("non-finite BF16 weight in safetensors".into()));
+                }
+                out.push(v);
             }
-            Ok(out)
+            out
         }
         "F32" => {
+            if byte_len % 4 != 0 {
+                return Err(TensorError::InvalidArg("misaligned F32 tensor byte length".into()));
+            }
             let mut out = Vec::with_capacity(byte_len / 4);
             for ch in raw.chunks_exact(4) {
-                out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                if !v.is_finite() {
+                    return Err(TensorError::InvalidArg("non-finite F32 weight in safetensors".into()));
+                }
+                out.push(v);
             }
-            Ok(out)
+            out
         }
-        other => Err(TensorError::InvalidArg(format!("unsupported dtype {other}"))),
-    }
+        other => return Err(TensorError::InvalidArg(format!("unsupported dtype {other}"))),
+    };
+    Ok(out)
 }
 
 struct RealHfW4Model {
@@ -477,10 +513,18 @@ impl RealHfW4Model {
         let mut file = File::open(dir.join("model.safetensors"))?;
         let mut lb = [0u8; 8];
         file.read_exact(&mut lb)?;
-        let hdr_len = u64::from_le_bytes(lb) as usize;
+        let hdr_len_u64 = u64::from_le_bytes(lb);
+        if hdr_len_u64 == 0 || hdr_len_u64 as usize > MAX_ST_HEADER_BYTES {
+            return Err(TensorError::InvalidArg(format!(
+                "invalid safetensors header length: {hdr_len_u64}"
+            )));
+        }
+        let hdr_len = hdr_len_u64 as usize;
         let mut hdr_bytes = vec![0u8; hdr_len];
         file.read_exact(&mut hdr_bytes)?;
-        let data_start = 8u64 + hdr_len as u64;
+        let data_start = 8u64
+            .checked_add(hdr_len_u64)
+            .ok_or_else(|| TensorError::InvalidArg("safetensors header overflow".into()))?;
 
         let raw_hdr: HashMap<String, serde_json::Value> = serde_json::from_slice(&hdr_bytes)
             .map_err(|e| TensorError::InvalidArg(format!("st hdr: {e}")))?;
@@ -498,6 +542,9 @@ impl RealHfW4Model {
         // Support both tied embeddings (SmolLM2 / Qwen2.5-0.5B) and untied `lm_head.weight` (Qwen2.5-1.5B+)!
         let lm_head_w4 = if raw_hdr.contains_key("lm_head.weight") {
             let lm_meta = get_meta("lm_head.weight")?;
+            if lm_meta.shape.len() < 2 {
+                return Err(TensorError::InvalidArg("lm_head.weight must be 2D".into()));
+            }
             let lm_data = read_st_f32(&mut file, data_start, &lm_meta)?;
             QuantizedW4Matrix::from_fp32_slice(&lm_data, lm_meta.shape[0], lm_meta.shape[1], dev)?
         } else {
@@ -514,6 +561,9 @@ impl RealHfW4Model {
         for i in 0..cfg.num_hidden_layers {
             let load_w4 = |f: &mut File, key: &str| -> Result<(QuantizedW4Matrix, usize)> {
                 let m = get_meta(key)?;
+                if m.shape.len() < 2 {
+                    return Err(TensorError::InvalidArg(format!("tensor {key} must be 2D")));
+                }
                 let data = read_st_f32(f, data_start, &m)?;
                 let n = m.shape[0];
                 let k = m.shape[1];
@@ -572,11 +622,23 @@ impl RealHfW4Model {
     }
 
     fn embed_tokens(&self, tokens: &[u32], dev: &Device) -> Result<Tensor> {
-        let mut buf = Vec::with_capacity(tokens.len() * self.d_model);
+        if self.vocab_size == 0 || self.d_model == 0 {
+            return Err(TensorError::InvalidArg("empty vocab or d_model".into()));
+        }
+        let mut buf = Vec::with_capacity(tokens.len().saturating_mul(self.d_model));
         for &tid in tokens {
             let idx = (tid as usize) % self.vocab_size;
-            let off = idx * self.d_model;
-            buf.extend_from_slice(&self.embed_cpu[off..off + self.d_model]);
+            let off = idx
+                .checked_mul(self.d_model)
+                .ok_or_else(|| TensorError::InvalidArg("embed offset overflow".into()))?;
+            let end = off
+                .checked_add(self.d_model)
+                .ok_or_else(|| TensorError::InvalidArg("embed end overflow".into()))?;
+            let row = self
+                .embed_cpu
+                .get(off..end)
+                .ok_or_else(|| TensorError::InvalidArg("embed slice out of bounds".into()))?;
+            buf.extend_from_slice(row);
         }
         Tensor::from_slice(&buf, Shape::new([tokens.len(), self.d_model]), dev)
     }
@@ -592,11 +654,19 @@ impl RealHfW4Model {
         let raw = logits.to_vec()?;
         let mut next_ids = Vec::with_capacity(tokens.len());
         for m in 0..tokens.len() {
-            let slice = &raw[m * self.vocab_size..(m + 1) * self.vocab_size];
+            let start = m
+                .checked_mul(self.vocab_size)
+                .ok_or_else(|| TensorError::InvalidArg("logits offset overflow".into()))?;
+            let end = start
+                .checked_add(self.vocab_size)
+                .ok_or_else(|| TensorError::InvalidArg("logits end overflow".into()))?;
+            let slice = raw
+                .get(start..end)
+                .ok_or_else(|| TensorError::InvalidArg("logits slice out of bounds".into()))?;
             let mut best_i = 0usize;
             let mut best_v = f32::NEG_INFINITY;
             for (i, &v) in slice.iter().enumerate() {
-                if v > best_v {
+                if v.is_finite() && v > best_v {
                     best_v = v;
                     best_i = i;
                 }
@@ -961,7 +1031,7 @@ pub fn cmd_arch_lab(args: &[String]) -> Result<()> {
     // ── ARCH 6: Looped Weight-Tied Universal Transformer + Adaptive Early-Exit (ALICE ACT!) ──
     {
         // Only 3 unique W4 blocks looped 1..4x dynamically (ALICE Focus Gate: easy=1-2 loops, hard=4 loops -> avg 1.9 loops = 5.7 effective layers!)
-        let unique_blocks = &w4_blocks[0..3];
+        let unique_blocks = &w4_blocks[0..3.min(w4_blocks.len())];
         let vram_mb = unique_blocks.iter().map(|b| b.vram_bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0);
         let x1 = Tensor::from_slice(&synth_weights(1, d_model, 41), Shape::new([1, d_model]), &device)?;
         let mut net = mesh.connect()?;
@@ -1217,8 +1287,12 @@ pub fn cmd_arch_lab(args: &[String]) -> Result<()> {
             let addr = mesh.addr;
             let phys = physics;
             handles.push(thread::spawn(move || -> usize {
-                let mut stream = TcpStream::connect(addr).unwrap();
+                let Ok(mut stream) = TcpStream::connect(addr) else {
+                    return 0;
+                };
                 let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                 let pkt = vec![(lid as u8).wrapping_add(1); 128];
                 let d = phys.delay_for_bytes(pkt.len(), lid + 1);
                 let _ = stream.write_all(&(pkt.len() as u32).to_le_bytes());
@@ -1252,8 +1326,12 @@ pub fn cmd_arch_lab(args: &[String]) -> Result<()> {
             let addr = mesh.addr;
             let phys = physics;
             ret_handles.push(thread::spawn(move || -> usize {
-                let mut stream = TcpStream::connect(addr).unwrap();
+                let Ok(mut stream) = TcpStream::connect(addr) else {
+                    return 0;
+                };
                 let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                 let pkt = vec![99u8; 256];
                 let d = phys.delay_for_bytes(pkt.len(), lid + 100);
                 let _ = stream.write_all(&(pkt.len() as u32).to_le_bytes());

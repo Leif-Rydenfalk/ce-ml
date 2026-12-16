@@ -13,6 +13,7 @@ thiserror.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 rayon.workspace = true
+libc.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { version = "31.0", default-features = false, features = ["std", "webgpu", "wgsl"] }

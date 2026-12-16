@@ -4,6 +4,7 @@ pub mod autograd;
 pub mod cpu_ops;
 pub mod device;
 pub mod error;
+pub mod gguf;
 pub mod gpu;
 pub mod kv_ops;
 pub mod quant_ops;

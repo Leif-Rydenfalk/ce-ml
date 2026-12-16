@@ -10,10 +10,11 @@
 
 mod arch_lab;
 mod multimodal_gen;
+mod qwen4_cluster;
+mod secure;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,31 +99,60 @@ fn flatten_varmap(vm: &VarMap) -> Result<Vec<f32>> {
 }
 
 fn load_flat_varmap(vm: &VarMap, flat: &[f32]) -> Result<()> {
+    if !flat.iter().all(|v| v.is_finite()) {
+        return Err(TensorError::InvalidArg("non-finite weight in flat vector".into()));
+    }
     let mut off = 0usize;
     for (_, t) in vm.named_params() {
         let n = t.numel();
-        let slice = &flat[off..off + n];
+        let end = off
+            .checked_add(n)
+            .ok_or_else(|| TensorError::InvalidArg("varmap offset overflow".into()))?;
+        let slice = flat
+            .get(off..end)
+            .ok_or_else(|| TensorError::InvalidArg("varmap weight length mismatch".into()))?;
         let raw = RawTensor::from_vec(slice.to_vec(), t.shape().clone(), &t.device())?;
         t.set_data(raw)?;
-        off += n;
+        off = end;
     }
     Ok(())
 }
 
-/// Quantize a pseudo-gradient vector `delta` to symmetric INT8 + f32 scale (4x WAN compression!).
-fn quantize_int8(delta: &[f32]) -> (f32, Vec<u8>) {
-    let max_abs = delta.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-7);
-    let scale = max_abs / 127.0;
+/// Quantize a finite pseudo-gradient vector `delta` to symmetric INT8 + f32 scale (4x WAN compression!).
+/// Rejects NaN/Inf inputs instead of silently corrupting scale or weights.
+fn quantize_int8(delta: &[f32]) -> Result<(f32, Vec<u8>)> {
+    let mut max_abs = 0.0f32;
+    for &v in delta {
+        if !v.is_finite() {
+            return Err(TensorError::InvalidArg(
+                "NaN/Inf detected before INT8 quantization".into(),
+            ));
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let scale = max_abs.max(1e-7) / 127.0;
     let inv = 1.0 / scale;
     let q: Vec<u8> = delta
         .iter()
         .map(|&v| ((v * inv).round().clamp(-127.0, 127.0) as i8) as u8)
         .collect();
-    (scale, q)
+    Ok((scale, q))
 }
 
-fn dequantize_int8(scale: f32, q: &[u8]) -> Vec<f32> {
-    q.iter().map(|&b| ((b as i8) as f32) * scale).collect()
+fn dequantize_int8(scale: f32, q: &[u8]) -> std::result::Result<Vec<f32>, secure::HttpErr> {
+    let scale = secure::finite_scale(scale)?;
+    let mut out = Vec::with_capacity(q.len());
+    for &b in q {
+        let v = ((b as i8) as f32) * scale;
+        if !v.is_finite() {
+            return Err(secure::HttpErr(400, "non-finite dequantized value"));
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 fn quick_cid(weights: &[f32]) -> String {
@@ -134,71 +164,43 @@ fn quick_cid(weights: &[f32]) -> String {
     format!("alice-cid-{h:016x}")
 }
 
-// ── Minimal Zero-Dep HTTP/1.1 Helpers (Binary + JSON!) ──────────────────────
-
-fn send_http(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(hdr.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Vec<u8>)> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
-        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    let method = parts.first().copied().unwrap_or("GET").to_string();
-    let path = parts.get(1).copied().unwrap_or("/").to_string();
-    let mut clen = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                clen = v.trim().parse().unwrap_or(0);
+/// Merge explicit CLI endpoints, env var endpoints, and emergent `ce-scale` mesh peers (zero hardcoded IPs).
+fn resolve_peer_candidates(explicit: &str, env_var: &str, default_port: u16) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_list = |s: &str| {
+        for raw in s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+            let ep = raw.to_string();
+            if !out.contains(&ep) {
+                out.push(ep);
             }
         }
+    };
+    push_list(explicit);
+    if let Ok(env_val) = std::env::var(env_var) {
+        push_list(&env_val);
     }
-    let mut body = vec![0u8; clen];
-    if clen > 0 {
-        reader.read_exact(&mut body)?;
+    for ep in secure::discover_peers(default_port) {
+        if !out.contains(&ep) {
+            out.push(ep);
+        }
     }
-    Ok((method, path, body))
+    out
 }
 
-fn http_call(addr: &str, method: &str, path: &str, body: Option<&[u8]>) -> std::io::Result<Vec<u8>> {
-    let clean = addr
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_end_matches('/');
-    let mut stream = TcpStream::connect(clean)?;
-    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(60)))?;
-    let payload = body.unwrap_or(&[]);
-    let hdr = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {clean}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(hdr.as_bytes())?;
-    if !payload.is_empty() {
-        stream.write_all(payload)?;
+fn build_server_auth(args: &[String]) -> Result<Arc<secure::Auth>> {
+    let mut extra = Vec::new();
+    let flag_keys = parse_str(args, "--trusted-keys", "");
+    for tok in flag_keys
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+    {
+        let bytes = secure::from_hex(tok)
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or_else(|| TensorError::InvalidArg(format!("invalid 32-byte hex key: {tok}")))?;
+        extra.push(bytes);
     }
-    stream.flush()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        Ok(raw[pos + 4..].to_vec())
-    } else {
-        Ok(raw)
-    }
+    let auth = secure::Auth::from_env(extra).map_err(TensorError::InvalidArg)?;
+    Ok(Arc::new(auth))
 }
 
 // ── ALICE-Train Coordinator (DiLoCo + Nesterov Outer Momentum + INT8 Sync) ──
@@ -241,12 +243,133 @@ struct CoordinatorState {
     quorum: usize,
 }
 
+pub(crate) fn handle_coordinator_req(
+    req: &secure::HttpReq,
+    st: &Arc<Mutex<CoordinatorState>>,
+) -> secure::Routed {
+    if req.method == "GET" && req.path == "/api/alice/status" {
+        let g = st.lock().unwrap_or_else(|e| e.into_inner());
+        let ratio = if g.total_wan_bytes > 0 {
+            g.equivalent_ddp_bytes as f64 / g.total_wan_bytes as f64
+        } else {
+            1.0
+        };
+        let resp = ClusterStatus {
+            protocol: "ALICE-DiLoCo-INT8-Muon/v1".into(),
+            d_model: g.d_model,
+            n_layers: g.n_layers,
+            num_params: g.weights.len(),
+            global_round: g.global_round,
+            checkpoint_cid: quick_cid(&g.weights),
+            peers: g.peers.values().cloned().collect(),
+            total_wan_bytes: g.total_wan_bytes,
+            equivalent_ddp_bytes: g.equivalent_ddp_bytes,
+            wan_compression_ratio: ratio,
+        };
+        let json = serde_json::to_vec_pretty(&resp)
+            .map_err(|_| secure::HttpErr(500, "json serialize failed"))?;
+        Ok(("application/json", json))
+    } else if req.method == "GET" && req.path == "/api/alice/weights" {
+        let g = st.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buf = Vec::with_capacity(16 + g.weights.len() * 4);
+        buf.extend_from_slice(&(g.global_round as u32).to_le_bytes());
+        buf.extend_from_slice(&(g.d_model as u32).to_le_bytes());
+        buf.extend_from_slice(&(g.n_layers as u32).to_le_bytes());
+        buf.extend_from_slice(&(g.weights.len() as u32).to_le_bytes());
+        for &w in &g.weights {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        Ok(("application/octet-stream", buf))
+    } else if req.method == "POST" && req.path == "/api/alice/push_delta" {
+        let push = secure::parse_push_delta(&req.body)?;
+        let delta = dequantize_int8(push.scale, push.q)?;
+        secure::ensure_finite(&delta)?;
+
+        let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+        if delta.len() != g.weights.len() {
+            return Err(secure::HttpErr(400, "delta length mismatch"));
+        }
+        let wan_bytes = req.body.len();
+        let ddp_bytes = g
+            .weights
+            .len()
+            .saturating_mul(4)
+            .saturating_mul(push.local_steps);
+        g.total_wan_bytes = g.total_wan_bytes.saturating_add(wan_bytes);
+        g.equivalent_ddp_bytes = g.equivalent_ddp_bytes.saturating_add(ddp_bytes);
+        let entry = g.peers.entry(push.node.clone()).or_insert_with(|| PeerInfo {
+            node: push.node.clone(),
+            device: push.device.clone(),
+            rounds_contributed: 0,
+            last_local_loss: push.local_loss,
+            total_wan_bytes: 0,
+        });
+        entry.rounds_contributed = entry.rounds_contributed.saturating_add(1);
+        entry.last_local_loss = push.local_loss;
+        entry.total_wan_bytes = entry.total_wan_bytes.saturating_add(wan_bytes);
+        g.pending_deltas.push(delta);
+
+        println!(
+            "  [peer:{:<14}] ({}) pushed {} KB INT8 delta (H={} local steps, loss={:.4})",
+            push.node,
+            push.device,
+            wan_bytes / 1024,
+            push.local_steps,
+            push.local_loss
+        );
+
+        if g.pending_deltas.len() >= g.quorum {
+            let k = g.pending_deltas.len() as f32;
+            let n = g.weights.len();
+            let mut avg = vec![0.0f32; n];
+            for d in &g.pending_deltas {
+                for i in 0..n {
+                    avg[i] += d[i] / k;
+                }
+            }
+            let beta = g.outer_beta;
+            let lr = g.outer_lr;
+            let mut next_vel = g.outer_vel.clone();
+            let mut next_w = g.weights.clone();
+            for i in 0..n {
+                let v = beta * next_vel[i] + avg[i];
+                let w = next_w[i] - lr * (avg[i] + beta * v);
+                if !v.is_finite() || !w.is_finite() {
+                    g.pending_deltas.clear();
+                    return Err(secure::HttpErr(400, "non-finite merge result rejected"));
+                }
+                next_vel[i] = v;
+                next_w[i] = w;
+            }
+            g.outer_vel = next_vel;
+            g.weights = next_w;
+            g.pending_deltas.clear();
+            g.global_round = g.global_round.saturating_add(1);
+            let ratio = g.equivalent_ddp_bytes as f64 / g.total_wan_bytes.max(1) as f64;
+            println!(
+                "==> [ALICE Round {}] Merged {} peers | CID={} | WAN={:.1} KB vs DDP={:.1} MB ({:.1}x less WAN traffic!)",
+                g.global_round,
+                k as usize,
+                quick_cid(&g.weights),
+                g.total_wan_bytes as f64 / 1024.0,
+                g.equivalent_ddp_bytes as f64 / (1024.0 * 1024.0),
+                ratio
+            );
+        }
+        let ack = format!("{{\"ok\":true,\"global_round\":{}}}", g.global_round);
+        Ok(("application/json", ack.into_bytes()))
+    } else {
+        Err(secure::HttpErr(404, "not found"))
+    }
+}
+
 fn cmd_coordinator(args: &[String]) -> Result<()> {
     let addr = parse_str(args, "--addr", "0.0.0.0:8790");
     let d_model = parse_usize(args, "--d-model", 192);
     let n_layers = parse_usize(args, "--layers", 4);
-    let quorum = parse_usize(args, "--quorum", 2);
+    let quorum = parse_usize(args, "--quorum", 2).max(1);
     let max_rounds = parse_usize(args, "--max-rounds", 0);
+    let auth = build_server_auth(args)?;
 
     let tok = shared_tokenizer();
     let cfg = alice_model_config(tok.vocab_size(), d_model, n_layers);
@@ -274,134 +397,18 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     println!("========================================================================");
     println!("  ALICE-Train DiLoCo Coordinator Ready on http://{addr}");
     println!("  Model  : TransformerLM ({n_params} params | d={d_model} L={n_layers})");
-    println!("  Quorum : {quorum} peers/round | Compression: INT8 Pseudo-Gradients");
+    println!("  Quorum : {quorum} peers/round | Auth: Ed25519 ce-cap (CORS disabled)");
     println!("========================================================================");
 
     for stream in listener.incoming().flatten() {
         let st = Arc::clone(&state);
+        let auth_c = Arc::clone(&auth);
         std::thread::spawn(move || {
-            let mut s = stream;
-            let Ok((method, path, body)) = read_http_request(&mut s) else {
-                return;
-            };
-            if method == "GET" && path == "/api/alice/status" {
-                let g = st.lock().unwrap();
-                let ratio = if g.total_wan_bytes > 0 {
-                    g.equivalent_ddp_bytes as f64 / g.total_wan_bytes as f64
-                } else {
-                    1.0
-                };
-                let resp = ClusterStatus {
-                    protocol: "ALICE-DiLoCo-INT8-Muon/v1".into(),
-                    d_model: g.d_model,
-                    n_layers: g.n_layers,
-                    num_params: g.weights.len(),
-                    global_round: g.global_round,
-                    checkpoint_cid: quick_cid(&g.weights),
-                    peers: g.peers.values().cloned().collect(),
-                    total_wan_bytes: g.total_wan_bytes,
-                    equivalent_ddp_bytes: g.equivalent_ddp_bytes,
-                    wan_compression_ratio: ratio,
-                };
-                let json = serde_json::to_vec_pretty(&resp).unwrap();
-                let _ = send_http(&mut s, "200 OK", "application/json", &json);
-            } else if method == "GET" && path == "/api/alice/weights" {
-                // Binary framing: [round: u32][d_model: u32][n_layers: u32][n_params: u32][f32 bytes...]
-                let g = st.lock().unwrap();
-                let mut buf = Vec::with_capacity(16 + g.weights.len() * 4);
-                buf.extend_from_slice(&(g.global_round as u32).to_le_bytes());
-                buf.extend_from_slice(&(g.d_model as u32).to_le_bytes());
-                buf.extend_from_slice(&(g.n_layers as u32).to_le_bytes());
-                buf.extend_from_slice(&(g.weights.len() as u32).to_le_bytes());
-                for &w in &g.weights {
-                    buf.extend_from_slice(&w.to_le_bytes());
-                }
-                let _ = send_http(&mut s, "200 OK", "application/octet-stream", &buf);
-            } else if method == "POST" && path == "/api/alice/push_delta" {
-                // Binary framing: [hdr_len: u32][json_meta][scale: f32][int8 delta bytes...]
-                if body.len() < 8 {
-                    let _ = send_http(&mut s, "400 Bad Request", "text/plain", b"short body");
-                    return;
-                }
-                let hdr_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
-                let meta_bytes = &body[4..4 + hdr_len];
-                let scale = f32::from_le_bytes(body[4 + hdr_len..8 + hdr_len].try_into().unwrap());
-                let q_bytes = &body[8 + hdr_len..];
-                let meta: serde_json::Value = serde_json::from_slice(meta_bytes).unwrap_or_default();
-                let node = meta["node"].as_str().unwrap_or("peer").to_string();
-                let device = meta["device"].as_str().unwrap_or("unknown").to_string();
-                let local_loss = meta["local_loss"].as_f64().unwrap_or(0.0) as f32;
-                let local_steps = meta["local_steps"].as_u64().unwrap_or(1) as usize;
-
-                let delta = dequantize_int8(scale, q_bytes);
-                let mut g = st.lock().unwrap();
-                if delta.len() != g.weights.len() {
-                    let _ = send_http(&mut s, "400 Bad Request", "text/plain", b"len mismatch");
-                    return;
-                }
-                let wan_bytes = body.len();
-                let ddp_bytes = g.weights.len() * 4 * local_steps;
-                g.total_wan_bytes += wan_bytes;
-                g.equivalent_ddp_bytes += ddp_bytes;
-                let entry = g.peers.entry(node.clone()).or_insert_with(|| PeerInfo {
-                    node: node.clone(),
-                    device: device.clone(),
-                    rounds_contributed: 0,
-                    last_local_loss: local_loss,
-                    total_wan_bytes: 0,
-                });
-                entry.rounds_contributed += 1;
-                entry.last_local_loss = local_loss;
-                entry.total_wan_bytes += wan_bytes;
-                g.pending_deltas.push(delta);
-
-                println!(
-                    "  [peer:{:<14}] ({}) pushed {} KB INT8 delta (H={} local steps, loss={:.4})",
-                    node,
-                    device,
-                    wan_bytes / 1024,
-                    local_steps,
-                    local_loss
-                );
-
-                if g.pending_deltas.len() >= g.quorum {
-                    let k = g.pending_deltas.len() as f32;
-                    let n = g.weights.len();
-                    let mut avg = vec![0.0f32; n];
-                    for d in &g.pending_deltas {
-                        for i in 0..n {
-                            avg[i] += d[i] / k;
-                        }
-                    }
-                    // Nesterov Outer Momentum DiLoCo Update!
-                    let beta = g.outer_beta;
-                    let lr = g.outer_lr;
-                    for i in 0..n {
-                        g.outer_vel[i] = beta * g.outer_vel[i] + avg[i];
-                        g.weights[i] -= lr * (avg[i] + beta * g.outer_vel[i]);
-                    }
-                    g.pending_deltas.clear();
-                    g.global_round += 1;
-                    let ratio = g.equivalent_ddp_bytes as f64 / g.total_wan_bytes.max(1) as f64;
-                    println!(
-                        "==> [ALICE Round {}] Merged {} peers | CID={} | WAN={:.1} KB vs DDP={:.1} MB ({:.1}x less WAN traffic!)",
-                        g.global_round,
-                        k as usize,
-                        quick_cid(&g.weights),
-                        g.total_wan_bytes as f64 / 1024.0,
-                        g.equivalent_ddp_bytes as f64 / (1024.0 * 1024.0),
-                        ratio
-                    );
-                }
-                let ack = format!("{{\"ok\":true,\"global_round\":{}}}", g.global_round);
-                let _ = send_http(&mut s, "200 OK", "application/json", ack.as_bytes());
-            } else {
-                let _ = send_http(&mut s, "404 Not Found", "text/plain", b"not found");
-            }
+            secure::serve_conn(stream, &auth_c, |req| handle_coordinator_req(req, &st));
         });
 
         if max_rounds > 0 {
-            let cur = state.lock().unwrap().global_round;
+            let cur = state.lock().unwrap_or_else(|e| e.into_inner()).global_round;
             if cur >= max_rounds {
                 std::thread::sleep(Duration::from_millis(500));
                 break;
@@ -414,7 +421,15 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
 // ── ALICE-Train Worker (Runs Local Muon/AdamW Steps + Pushes INT8 Pseudo-Grads!) ──
 
 fn cmd_worker(args: &[String]) -> Result<()> {
-    let host = parse_str(args, "--host", "127.0.0.1:8790");
+    let explicit_host = parse_str(args, "--host", "");
+    let coord_port = parse_usize(args, "--coord-port", 8790) as u16;
+    let candidates = resolve_peer_candidates(&explicit_host, "CE_DIST_COORDINATORS", coord_port);
+    if candidates.is_empty() {
+        return Err(TensorError::InvalidArg(
+            "no coordinator peers discovered via `ce-scale status` and no --host / CE_DIST_COORDINATORS provided".into(),
+        ));
+    }
+    let sk = secure::load_or_create_key().map_err(TensorError::InvalidArg)?;
     let node = parse_str(args, "--node", "worker");
     let shard = parse_usize(args, "--shard", 0);
     let rounds = parse_usize(args, "--rounds", 3);
@@ -425,13 +440,16 @@ fn cmd_worker(args: &[String]) -> Result<()> {
         _ => Device::best(),
     };
 
-    // Pull initial architecture & global weights from coordinator
-    let raw = http_call(&host, "GET", "/api/alice/weights", None)?;
+    // Pull initial architecture & global weights from first reachable coordinator peer
+    let (host, raw) = secure::failover(&candidates, |ep| {
+        secure::signed_call(&sk, ep, "GET", "/api/alice/weights", None, Duration::from_secs(5))
+    })
+    .map_err(TensorError::InvalidArg)?;
     if raw.len() < 16 {
         return Err(TensorError::InvalidArg("invalid coordinator weights".into()));
     }
-    let d_model = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-    let n_layers = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let d_model = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let n_layers = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
 
     let tok = shared_tokenizer();
     let cfg = alice_model_config(tok.vocab_size(), d_model, n_layers);
@@ -452,21 +470,36 @@ fn cmd_worker(args: &[String]) -> Result<()> {
     );
 
     for r in 0..rounds {
-        let w_raw = http_call(&host, "GET", "/api/alice/weights", None)?;
+        let w_raw = secure::signed_call(
+            &sk,
+            &host,
+            "GET",
+            "/api/alice/weights",
+            None,
+            Duration::from_secs(5),
+        )
+        .map_err(TensorError::InvalidArg)?;
         if w_raw.len() < 16 {
             println!("  [{node}] coordinator completed all rounds — disconnecting cleanly.");
             break;
         }
-        let g_round = u32::from_le_bytes(w_raw[0..4].try_into().unwrap()) as usize;
-        let n_params = u32::from_le_bytes(w_raw[12..16].try_into().unwrap()) as usize;
-        if w_raw.len() < 16 + n_params * 4 {
+        let g_round = u32::from_le_bytes([w_raw[0], w_raw[1], w_raw[2], w_raw[3]]) as usize;
+        let n_params = u32::from_le_bytes([w_raw[12], w_raw[13], w_raw[14], w_raw[15]]) as usize;
+        let expected_len = 16usize
+            .checked_add(n_params.saturating_mul(4))
+            .ok_or_else(|| TensorError::InvalidArg("weights frame overflow".into()))?;
+        if w_raw.len() < expected_len {
             println!("  [{node}] coordinator closed after global round #{g_round} — done.");
             break;
         }
         let mut w_global = Vec::with_capacity(n_params);
         for i in 0..n_params {
             let off = 16 + i * 4;
-            w_global.push(f32::from_le_bytes(w_raw[off..off + 4].try_into().unwrap()));
+            let v = f32::from_le_bytes([w_raw[off], w_raw[off + 1], w_raw[off + 2], w_raw[off + 3]]);
+            if !v.is_finite() {
+                return Err(TensorError::InvalidArg("non-finite weight received from coordinator".into()));
+            }
+            w_global.push(v);
         }
         load_flat_varmap(&vm, &w_global)?;
 
@@ -524,7 +557,7 @@ fn cmd_worker(args: &[String]) -> Result<()> {
             .zip(w_local.iter())
             .map(|(g, l)| g - l)
             .collect();
-        let (scale, q_bytes) = quantize_int8(&delta);
+        let (scale, q_bytes) = quantize_int8(&delta)?;
 
         let meta = serde_json::json!({
             "node": node,
@@ -533,14 +566,23 @@ fn cmd_worker(args: &[String]) -> Result<()> {
             "local_steps": local_steps,
             "local_loss": end_loss,
         });
-        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let meta_bytes = serde_json::to_vec(&meta)
+            .map_err(|e| TensorError::InvalidArg(format!("meta json: {e}")))?;
         let mut payload = Vec::with_capacity(8 + meta_bytes.len() + q_bytes.len());
         payload.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
         payload.extend_from_slice(&meta_bytes);
         payload.extend_from_slice(&scale.to_le_bytes());
         payload.extend_from_slice(&q_bytes);
 
-        let ack = http_call(&host, "POST", "/api/alice/push_delta", Some(&payload))?;
+        let ack = secure::signed_call(
+            &sk,
+            &host,
+            "POST",
+            "/api/alice/push_delta",
+            Some(&payload),
+            Duration::from_secs(5),
+        )
+        .map_err(TensorError::InvalidArg)?;
         println!(
             "  [{node}] local round {}/{rounds} (global #{g_round}) | loss {:.4} -> {:.4} | {:.2}s | sent {:.1} KB INT8 | ack={}",
             r + 1,
@@ -550,7 +592,6 @@ fn cmd_worker(args: &[String]) -> Result<()> {
             payload.len() as f64 / 1024.0,
             String::from_utf8_lossy(&ack)
         );
-        // Brief pause so peers sync cleanly onto the next global round
         std::thread::sleep(Duration::from_millis(400));
     }
     Ok(())
@@ -558,11 +599,72 @@ fn cmd_worker(args: &[String]) -> Result<()> {
 
 // ── ALICE-Run Pipeline-Sharded Distributed Inference (Stage 0 -> INT8 -> Stage 1!) ──
 
+pub(crate) fn handle_stage1_req(
+    req: &secure::HttpReq,
+    model: &TransformerLM,
+    split: usize,
+    n_layers: usize,
+    d_model: usize,
+    device: &Device,
+) -> secure::Routed {
+    if req.method == "GET" && req.path == "/api/alice/health" {
+        return Ok(("text/plain", b"ALICE-Run Stage1 Online".to_vec()));
+    }
+    if req.method != "POST" || req.path != "/api/alice/stage1" {
+        return Err(secure::HttpErr(404, "not found"));
+    }
+    let frame = secure::parse_stage1_frame(&req.body, d_model)?;
+    let act_f32 = dequantize_int8(frame.scale, frame.q)?;
+    secure::ensure_finite(&act_f32)?;
+
+    if split > model.blocks.len() {
+        return Err(secure::HttpErr(500, "invalid split"));
+    }
+    let last_idx = frame.t.checked_sub(1).ok_or(secure::HttpErr(400, "empty sequence"))?;
+
+    let t0 = Instant::now();
+    let logits_last = no_grad(|| -> Result<Vec<f32>> {
+        let mut h = Tensor::from_slice(&act_f32, Shape::new(vec![frame.b, frame.t, frame.d]), device)?;
+        for blk in &model.blocks[split..] {
+            h = blk.forward(h)?;
+        }
+        h = model.final_norm.forward(h)?;
+        let last_h = h.slice(1, last_idx, 1)?;
+        let logits = match &model.lm_head {
+            Some(head) => head.forward(last_h)?,
+            None => last_h.matmul_t(&model.tok_emb.weight)?,
+        };
+        logits.to_vec()
+    })
+    .map_err(|_| secure::HttpErr(500, "stage1 forward failed"))?;
+    let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    secure::ensure_finite(&logits_last)?;
+
+    let top_id = logits_last
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let resp = serde_json::json!({
+        "stage1_device": device.name(),
+        "layers_run": format!("{split}..{n_layers}"),
+        "wan_rx_bytes": req.body.len(),
+        "stage1_ms": dt_ms,
+        "top_token_id": top_id,
+        "logit_preview": &logits_last[..4.min(logits_last.len())],
+    });
+    let body = serde_json::to_vec(&resp).map_err(|_| secure::HttpErr(500, "json serialize failed"))?;
+    Ok(("application/json", body))
+}
+
 fn cmd_stage1(args: &[String]) -> Result<()> {
     let addr = parse_str(args, "--addr", "0.0.0.0:8791");
     let d_model = parse_usize(args, "--d-model", 384);
     let n_layers = parse_usize(args, "--layers", 8);
-    let split = parse_usize(args, "--split", n_layers / 2);
+    let split = parse_usize(args, "--split", n_layers / 2).min(n_layers);
+    let auth = build_server_auth(args)?;
     let device = match parse_str(args, "--device", "best").as_str() {
         "cpu" => Device::Cpu,
         _ => Device::best(),
@@ -576,63 +678,31 @@ fn cmd_stage1(args: &[String]) -> Result<()> {
     println!("========================================================================");
     println!("  ALICE-Run Pipeline Stage 1 Server Ready on http://{addr}");
     println!("  Device: {} | Owns Layers {split}..{n_layers} + LM Head (d={d_model})", device.name());
+    println!("  Auth  : Ed25519 ce-cap enforced | CORS disabled | Per-request isolation");
     println!("========================================================================");
 
-    for mut stream in listener.incoming().flatten() {
-        let Ok((method, path, body)) = read_http_request(&mut stream) else {
-            continue;
-        };
-        if method == "POST" && path == "/api/alice/stage1" && body.len() >= 16 {
-            let b = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
-            let t = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
-            let d = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-            let scale = f32::from_le_bytes(body[12..16].try_into().unwrap());
-            let act_f32 = dequantize_int8(scale, &body[16..]);
-
-            let t0 = Instant::now();
-            let logits_last = no_grad(|| -> Result<Vec<f32>> {
-                let mut h = Tensor::from_slice(&act_f32, Shape::new(vec![b, t, d]), &device)?;
-                for blk in &model.blocks[split..] {
-                    h = blk.forward(h)?;
-                }
-                h = model.final_norm.forward(h)?;
-                let last_h = h.slice(1, t - 1, 1)?;
-                let logits = match &model.lm_head {
-                    Some(head) => head.forward(last_h)?,
-                    None => last_h.matmul_t(&model.tok_emb.weight)?,
-                };
-                logits.to_vec()
-            })?;
-            let dt_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-            let top_id = logits_last
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let resp = serde_json::json!({
-                "stage1_device": device.name(),
-                "layers_run": format!("{split}..{n_layers}"),
-                "wan_rx_bytes": body.len(),
-                "stage1_ms": dt_ms,
-                "top_token_id": top_id,
-                "logit_preview": &logits_last[..4.min(logits_last.len())],
-            });
-            let _ = send_http(&mut stream, "200 OK", "application/json", &serde_json::to_vec(&resp).unwrap());
-        } else {
-            let _ = send_http(&mut stream, "200 OK", "text/plain", b"ALICE-Run Stage1 Online");
-        }
+    for stream in listener.incoming().flatten() {
+        secure::serve_conn(stream, &auth, |req| {
+            handle_stage1_req(req, &model, split, n_layers, d_model, &device)
+        });
     }
     Ok(())
 }
 
 fn cmd_stage0(args: &[String]) -> Result<()> {
-    let stage1_host = parse_str(args, "--stage1", "127.0.0.1:8791");
+    let explicit_peers = parse_str(args, "--stage1", "");
+    let stage1_port = parse_usize(args, "--stage1-port", 8791) as u16;
+    let candidates = resolve_peer_candidates(&explicit_peers, "CE_DIST_STAGE1_PEERS", stage1_port);
+    if candidates.is_empty() {
+        return Err(TensorError::InvalidArg(
+            "no stage1 peers discovered via `ce-scale status` and no --stage1 / CE_DIST_STAGE1_PEERS provided".into(),
+        ));
+    }
+    let sk = secure::load_or_create_key().map_err(TensorError::InvalidArg)?;
     let d_model = parse_usize(args, "--d-model", 384);
     let n_layers = parse_usize(args, "--layers", 8);
-    let split = parse_usize(args, "--split", n_layers / 2);
-    let seq_len = parse_usize(args, "--seq", 32);
+    let split = parse_usize(args, "--split", n_layers / 2).min(n_layers);
+    let seq_len = parse_usize(args, "--seq", 32).max(1);
     let device = match parse_str(args, "--device", "cpu").as_str() {
         "best" | "gpu" => Device::best(),
         _ => Device::Cpu,
@@ -654,7 +724,7 @@ fn cmd_stage0(args: &[String]) -> Result<()> {
         Ok((v, t0.elapsed().as_secs_f64() * 1e3))
     })?;
 
-    let (scale, q_act) = quantize_int8(&h_stage0);
+    let (scale, q_act) = quantize_int8(&h_stage0)?;
     let mut payload = Vec::with_capacity(16 + q_act.len());
     payload.extend_from_slice(&1u32.to_le_bytes());
     payload.extend_from_slice(&(seq_len as u32).to_le_bytes());
@@ -662,7 +732,10 @@ fn cmd_stage0(args: &[String]) -> Result<()> {
     payload.extend_from_slice(&scale.to_le_bytes());
     payload.extend_from_slice(&q_act);
 
-    let resp_raw = http_call(&stage1_host, "POST", "/api/alice/stage1", Some(&payload))?;
+    let (stage1_host, resp_raw) = secure::failover(&candidates, |ep| {
+        secure::signed_call(&sk, ep, "POST", "/api/alice/stage1", Some(&payload), Duration::from_secs(3))
+    })
+    .map_err(TensorError::InvalidArg)?;
     let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
     let resp: serde_json::Value = serde_json::from_slice(&resp_raw).unwrap_or_default();
 
@@ -679,13 +752,14 @@ fn cmd_stage0(args: &[String]) -> Result<()> {
     })?;
 
     println!("========================================================================");
-    println!("  ALICE-Run Distributed Pipeline Inference (2 Physical Machines over ce-net!)");
+    println!("  ALICE-Run Distributed Pipeline Inference (Emergent ce-scale Failover)");
     println!("  Model       : TransformerLM ({} params | d={d_model} L={n_layers} | split 0..{split} -> {split}..{n_layers})", vm.num_params());
     println!("  Stage 0     : {} ({:.2} ms)", device.name(), stage0_ms);
     println!(
-        "  WAN Hop     : {:.1} KB INT8 activation (4.0x compressed vs {:.1} KB FP32) -> http://{stage1_host}",
+        "  WAN Hop     : {:.1} KB INT8 activation (4.0x compressed vs {:.1} KB FP32) -> http://{stage1_host} (candidates={})",
         payload.len() as f64 / 1024.0,
-        (h_stage0.len() * 4) as f64 / 1024.0
+        (h_stage0.len() * 4) as f64 / 1024.0,
+        candidates.len()
     );
     println!(
         "  Stage 1     : {} ({:.2} ms)",
@@ -763,9 +837,10 @@ fn cmd_wifi_bench(args: &[String]) -> Result<()> {
                 if li < hops {
                     // INT8 quantize + realistic Wi-Fi hop per pipeline stage!
                     let v = h.to_vec()?;
-                    let (sc, q) = quantize_int8(&v);
+                    let (sc, q) = quantize_int8(&v)?;
                     wifi_sleep_ms(wifi_rtt_ms, wifi_jitter_ms, step * hops + li);
-                    let deq = dequantize_int8(sc, &q);
+                    let deq = dequantize_int8(sc, &q)
+                        .map_err(|e| TensorError::InvalidArg(e.1.into()))?;
                     h = Tensor::from_slice(&deq, h.shape().clone(), &device)?;
                 }
             }
@@ -788,9 +863,10 @@ fn cmd_wifi_bench(args: &[String]) -> Result<()> {
             let h0 = big_model.tok_emb.forward_ids(&seq_moe, Shape::new(vec![1, seq_moe.len()]))?;
             // Single parallel Wi-Fi RTT (max of 2 concurrent hops instead of 6 sequential hops!)
             let v0 = h0.to_vec()?;
-            let (sc, q) = quantize_int8(&v0);
+            let (sc, q) = quantize_int8(&v0)?;
             wifi_sleep_ms(wifi_rtt_ms, wifi_jitter_ms, step);
-            let deq = dequantize_int8(sc, &q);
+            let deq = dequantize_int8(sc, &q)
+                .map_err(|e| TensorError::InvalidArg(e.1.into()))?;
             let h_in = Tensor::from_slice(&deq, h0.shape().clone(), &device)?;
             let out0 = big_model.blocks[e0].forward(h_in.clone())?;
             let out1 = big_model.blocks[e1].forward(h_in)?;
@@ -896,11 +972,34 @@ fn parse_usize(args: &[String], flag: &str, default: usize) -> usize {
     parse_str(args, flag, "").parse().unwrap_or(default)
 }
 
+fn cmd_keygen() -> Result<()> {
+    let sk = secure::load_or_create_key().map_err(TensorError::InvalidArg)?;
+    let pk_hex = secure::to_hex(sk.verifying_key().as_bytes());
+    println!("ce-dist Ed25519 public key (add to CE_DIST_TRUSTED_KEYS or ~/.ce/dist-trusted-keys):");
+    println!("{pk_hex}");
+    Ok(())
+}
+
+fn cmd_discover(args: &[String]) -> Result<()> {
+    let port = parse_usize(args, "--port", 8791) as u16;
+    let peers = secure::discover_peers(port);
+    println!("Discovered {} emergent ce-scale peers on port {port}:", peers.len());
+    for p in peers {
+        println!("  {p}");
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let rest = if args.len() > 2 { &args[2..] } else { &[] };
     let res = match cmd {
+        "keygen" => cmd_keygen(),
+        "discover" => cmd_discover(rest),
+        "qwen4-plan" => qwen4_cluster::cmd_qwen4_plan(rest),
+        "bench-gguf" => qwen4_cluster::cmd_bench_gguf(rest),
+        "bench-qwen4-a3b" => qwen4_cluster::cmd_bench_qwen4_a3b(rest),
         "coordinator" => cmd_coordinator(rest),
         "worker" => cmd_worker(rest),
         "stage1" => cmd_stage1(rest),
@@ -911,10 +1010,15 @@ fn main() {
         "gen-video" => multimodal_gen::cmd_multimodal_gen(rest, true),
         _ => {
             eprintln!("ce-dist — Project ALICE Distributed Training & Pipeline Inference over ce-net");
-            eprintln!("  ce-dist coordinator [--addr 0.0.0.0:8790] [--d-model 192] [--layers 4] [--quorum 2]");
-            eprintln!("  ce-dist worker      [--host IP:8790] [--node name] [--device best|cpu] [--shard 0] [--rounds 3] [--local-steps 30] [--muon]");
-            eprintln!("  ce-dist stage1      [--addr 0.0.0.0:8791] [--d-model 384] [--layers 8] [--device best|cpu]");
-            eprintln!("  ce-dist stage0      [--stage1 IP:8791] [--d-model 384] [--layers 8] [--device cpu]");
+            eprintln!("  ce-dist keygen      (create/print Ed25519 keypair for ce-cap RPC auth)");
+            eprintln!("  ce-dist discover    [--port 8791] (list emergent ce-scale cluster peers)");
+            eprintln!("  ce-dist qwen4-plan  [--layers 40] [--port 8791] (emergent Qwen 4 35B-A3B sharding)");
+            eprintln!("  ce-dist bench-gguf  --gguf PATH [--device cpu|gpu|hybrid] [--ngl N] [--prompt 8] [--gen 16]");
+            eprintln!("  ce-dist bench-qwen4-a3b [--quant q4_k|q8_0] [--device cpu|gpu|hybrid] [--ngl 40] [--tokens 12]");
+            eprintln!("  ce-dist coordinator [--addr 0.0.0.0:8790] [--d-model 192] [--layers 4] [--quorum 2] [--trusted-keys HEX,...]");
+            eprintln!("  ce-dist worker      [--host IP:PORT,...] [--coord-port 8790] [--node name] [--device best|cpu] [--shard 0] [--rounds 3] [--local-steps 30] [--muon]");
+            eprintln!("  ce-dist stage1      [--addr 0.0.0.0:8791] [--d-model 384] [--layers 8] [--device best|cpu] [--trusted-keys HEX,...]");
+            eprintln!("  ce-dist stage0      [--stage1 IP:PORT,...] [--stage1-port 8791] [--d-model 384] [--layers 8] [--device cpu]");
             eprintln!("  ce-dist wifi-bench  [--wifi-rtt-ms 8] [--wifi-jitter-ms 4] [--hops 6] [--draft-k 8] [--batch-users 8] [--device best|cpu]");
             eprintln!("  ce-dist arch-lab    [--device gpu|best|cpu] [--layers 12] [--d-model 1024] [--d-ff 2816] [--wifi-rtt-ms 8] [--hf-model PATH]");
             eprintln!("  ce-dist gen-image   [--device gpu|best|cpu] [--prompt TEXT] [--steps 8] [--out PATH]");
