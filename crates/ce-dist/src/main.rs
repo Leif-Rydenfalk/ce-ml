@@ -164,8 +164,14 @@ fn quick_cid(weights: &[f32]) -> String {
     format!("alice-cid-{h:016x}")
 }
 
-/// Merge explicit CLI endpoints, env var endpoints, and emergent `ce-scale` mesh peers (zero hardcoded IPs).
-fn resolve_peer_candidates(explicit: &str, env_var: &str, default_port: u16) -> Vec<String> {
+/// Merge explicit CLI endpoints, env var endpoints, and emergent `ce-scale` capability/mesh peers
+/// (zero hardcoded IPs or service ports).
+fn resolve_peer_candidates(
+    explicit: &str,
+    env_var: &str,
+    explicit_port: Option<u16>,
+    capability: &str,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push_list = |s: &str| {
         for raw in s.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
@@ -179,7 +185,7 @@ fn resolve_peer_candidates(explicit: &str, env_var: &str, default_port: u16) -> 
     if let Ok(env_val) = std::env::var(env_var) {
         push_list(&env_val);
     }
-    for ep in secure::discover_peers(default_port) {
+    for ep in secure::discover_peers(explicit_port, Some(capability)) {
         if !out.contains(&ep) {
             out.push(ep);
         }
@@ -236,15 +242,18 @@ struct CoordinatorState {
     global_round: usize,
     outer_lr: f32,
     outer_beta: f32,
-    peers: BTreeMap<String, PeerInfo>,
+    /// Keyed strictly by verified Ed25519 pubkey (bounded by trusted keyset; immune to push.node spoofing).
+    peers: BTreeMap<[u8; 32], PeerInfo>,
     total_wan_bytes: usize,
     equivalent_ddp_bytes: usize,
-    pending_deltas: Vec<Vec<f32>>,
+    /// Keyed strictly by verified Ed25519 pubkey: one delta per distinct peer per round (blocks single-key quorum bypass).
+    pending_deltas: BTreeMap<[u8; 32], Vec<f32>>,
     quorum: usize,
 }
 
 pub(crate) fn handle_coordinator_req(
     req: &secure::HttpReq,
+    verified_pk: [u8; 32],
     st: &Arc<Mutex<CoordinatorState>>,
 ) -> secure::Routed {
     if req.method == "GET" && req.path == "/api/alice/status" {
@@ -285,10 +294,19 @@ pub(crate) fn handle_coordinator_req(
         let delta = dequantize_int8(push.scale, push.q)?;
         secure::ensure_finite(&delta)?;
 
+        let auth_node_id = format!("ed25519:{}", &secure::to_hex(&verified_pk)[..16]);
+
         let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
         if delta.len() != g.weights.len() {
             return Err(secure::HttpErr(400, "delta length mismatch"));
         }
+        if g.pending_deltas.contains_key(&verified_pk) {
+            return Err(secure::HttpErr(
+                409,
+                "peer already submitted delta for current round",
+            ));
+        }
+
         let wan_bytes = req.body.len();
         let ddp_bytes = g
             .weights
@@ -297,8 +315,8 @@ pub(crate) fn handle_coordinator_req(
             .saturating_mul(push.local_steps);
         g.total_wan_bytes = g.total_wan_bytes.saturating_add(wan_bytes);
         g.equivalent_ddp_bytes = g.equivalent_ddp_bytes.saturating_add(ddp_bytes);
-        let entry = g.peers.entry(push.node.clone()).or_insert_with(|| PeerInfo {
-            node: push.node.clone(),
+        let entry = g.peers.entry(verified_pk).or_insert_with(|| PeerInfo {
+            node: auth_node_id.clone(),
             device: push.device.clone(),
             rounds_contributed: 0,
             last_local_loss: push.local_loss,
@@ -307,11 +325,11 @@ pub(crate) fn handle_coordinator_req(
         entry.rounds_contributed = entry.rounds_contributed.saturating_add(1);
         entry.last_local_loss = push.local_loss;
         entry.total_wan_bytes = entry.total_wan_bytes.saturating_add(wan_bytes);
-        g.pending_deltas.push(delta);
+        g.pending_deltas.insert(verified_pk, delta);
 
         println!(
-            "  [peer:{:<14}] ({}) pushed {} KB INT8 delta (H={} local steps, loss={:.4})",
-            push.node,
+            "  [peer:{:<24}] ({}) pushed {} KB INT8 delta (H={} local steps, loss={:.4})",
+            auth_node_id,
             push.device,
             wan_bytes / 1024,
             push.local_steps,
@@ -322,7 +340,7 @@ pub(crate) fn handle_coordinator_req(
             let k = g.pending_deltas.len() as f32;
             let n = g.weights.len();
             let mut avg = vec![0.0f32; n];
-            for d in &g.pending_deltas {
+            for d in g.pending_deltas.values() {
                 for i in 0..n {
                     avg[i] += d[i] / k;
                 }
@@ -347,7 +365,7 @@ pub(crate) fn handle_coordinator_req(
             g.global_round = g.global_round.saturating_add(1);
             let ratio = g.equivalent_ddp_bytes as f64 / g.total_wan_bytes.max(1) as f64;
             println!(
-                "==> [ALICE Round {}] Merged {} peers | CID={} | WAN={:.1} KB vs DDP={:.1} MB ({:.1}x less WAN traffic!)",
+                "==> [ALICE Round {}] Merged {} distinct verified peers | CID={} | WAN={:.1} KB vs DDP={:.1} MB ({:.1}x less WAN traffic!)",
                 g.global_round,
                 k as usize,
                 quick_cid(&g.weights),
@@ -364,7 +382,7 @@ pub(crate) fn handle_coordinator_req(
 }
 
 fn cmd_coordinator(args: &[String]) -> Result<()> {
-    let addr = parse_str(args, "--addr", "0.0.0.0:8790");
+    let addr = parse_str(args, "--addr", "0.0.0.0:0");
     let d_model = parse_usize(args, "--d-model", 192);
     let n_layers = parse_usize(args, "--layers", 4);
     let quorum = parse_usize(args, "--quorum", 2).max(1);
@@ -389,22 +407,26 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         peers: BTreeMap::new(),
         total_wan_bytes: 0,
         equivalent_ddp_bytes: 0,
-        pending_deltas: Vec::new(),
+        pending_deltas: BTreeMap::new(),
         quorum,
     }));
 
     let listener = TcpListener::bind(&addr)?;
+    let bound = listener.local_addr()?;
     println!("========================================================================");
-    println!("  ALICE-Train DiLoCo Coordinator Ready on http://{addr}");
+    println!("  ALICE-Train DiLoCo Coordinator Ready on {bound} (cap: ce://llm/coordinator)");
     println!("  Model  : TransformerLM ({n_params} params | d={d_model} L={n_layers})");
-    println!("  Quorum : {quorum} peers/round | Auth: Ed25519 ce-cap (CORS disabled)");
+    println!(
+        "  Quorum : {quorum} distinct Ed25519 keys/round | Trusted: {} keys | CORS disabled",
+        auth.trusted_len()
+    );
     println!("========================================================================");
 
     for stream in listener.incoming().flatten() {
         let st = Arc::clone(&state);
         let auth_c = Arc::clone(&auth);
         std::thread::spawn(move || {
-            secure::serve_conn(stream, &auth_c, |req| handle_coordinator_req(req, &st));
+            secure::serve_conn(stream, &auth_c, |req, pk| handle_coordinator_req(req, pk, &st));
         });
 
         if max_rounds > 0 {
@@ -422,8 +444,14 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
 
 fn cmd_worker(args: &[String]) -> Result<()> {
     let explicit_host = parse_str(args, "--host", "");
-    let coord_port = parse_usize(args, "--coord-port", 8790) as u16;
-    let candidates = resolve_peer_candidates(&explicit_host, "CE_DIST_COORDINATORS", coord_port);
+    let coord_port_raw = parse_usize(args, "--coord-port", 0);
+    let coord_port = if coord_port_raw > 0 { Some(coord_port_raw as u16) } else { None };
+    let candidates = resolve_peer_candidates(
+        &explicit_host,
+        "CE_DIST_COORDINATORS",
+        coord_port,
+        "ce-ml.coordinator",
+    );
     if candidates.is_empty() {
         return Err(TensorError::InvalidArg(
             "no coordinator peers discovered via `ce-scale status` and no --host / CE_DIST_COORDINATORS provided".into(),
@@ -660,7 +688,7 @@ pub(crate) fn handle_stage1_req(
 }
 
 fn cmd_stage1(args: &[String]) -> Result<()> {
-    let addr = parse_str(args, "--addr", "0.0.0.0:8791");
+    let addr = parse_str(args, "--addr", "0.0.0.0:0");
     let d_model = parse_usize(args, "--d-model", 384);
     let n_layers = parse_usize(args, "--layers", 8);
     let split = parse_usize(args, "--split", n_layers / 2).min(n_layers);
@@ -675,14 +703,15 @@ fn cmd_stage1(args: &[String]) -> Result<()> {
     let model = TransformerLM::new(cfg, vm.builder())?;
 
     let listener = TcpListener::bind(&addr)?;
+    let bound = listener.local_addr()?;
     println!("========================================================================");
-    println!("  ALICE-Run Pipeline Stage 1 Server Ready on http://{addr}");
+    println!("  ALICE-Run Pipeline Stage 1 Server Ready on {bound} (cap: ce://llm/stage1)");
     println!("  Device: {} | Owns Layers {split}..{n_layers} + LM Head (d={d_model})", device.name());
     println!("  Auth  : Ed25519 ce-cap enforced | CORS disabled | Per-request isolation");
     println!("========================================================================");
 
     for stream in listener.incoming().flatten() {
-        secure::serve_conn(stream, &auth, |req| {
+        secure::serve_conn(stream, &auth, |req, _pk| {
             handle_stage1_req(req, &model, split, n_layers, d_model, &device)
         });
     }
@@ -691,8 +720,14 @@ fn cmd_stage1(args: &[String]) -> Result<()> {
 
 fn cmd_stage0(args: &[String]) -> Result<()> {
     let explicit_peers = parse_str(args, "--stage1", "");
-    let stage1_port = parse_usize(args, "--stage1-port", 8791) as u16;
-    let candidates = resolve_peer_candidates(&explicit_peers, "CE_DIST_STAGE1_PEERS", stage1_port);
+    let stage1_port_raw = parse_usize(args, "--stage1-port", 0);
+    let stage1_port = if stage1_port_raw > 0 { Some(stage1_port_raw as u16) } else { None };
+    let candidates = resolve_peer_candidates(
+        &explicit_peers,
+        "CE_DIST_STAGE1_PEERS",
+        stage1_port,
+        "ce-ml.stage1",
+    );
     if candidates.is_empty() {
         return Err(TensorError::InvalidArg(
             "no stage1 peers discovered via `ce-scale status` and no --stage1 / CE_DIST_STAGE1_PEERS provided".into(),
@@ -981,9 +1016,11 @@ fn cmd_keygen() -> Result<()> {
 }
 
 fn cmd_discover(args: &[String]) -> Result<()> {
-    let port = parse_usize(args, "--port", 8791) as u16;
-    let peers = secure::discover_peers(port);
-    println!("Discovered {} emergent ce-scale peers on port {port}:", peers.len());
+    let port_raw = parse_usize(args, "--port", 0);
+    let port = if port_raw > 0 { Some(port_raw as u16) } else { None };
+    let cap = parse_str(args, "--cap", "ce-ml.stage1");
+    let peers = secure::discover_peers(port, Some(&cap));
+    println!("Discovered {} emergent ce-scale endpoints (cap={cap}):", peers.len());
     for p in peers {
         println!("  {p}");
     }
@@ -1011,14 +1048,14 @@ fn main() {
         _ => {
             eprintln!("ce-dist — Project ALICE Distributed Training & Pipeline Inference over ce-net");
             eprintln!("  ce-dist keygen      (create/print Ed25519 keypair for ce-cap RPC auth)");
-            eprintln!("  ce-dist discover    [--port 8791] (list emergent ce-scale cluster peers)");
-            eprintln!("  ce-dist qwen4-plan  [--layers 40] [--port 8791] (emergent Qwen 4 35B-A3B sharding)");
+            eprintln!("  ce-dist discover    [--cap ce-ml.stage1] [--port N] (list emergent ce-scale cluster peers)");
+            eprintln!("  ce-dist qwen4-plan  [--layers 40] [--cap ce-ml.stage1] (emergent Qwen 4 35B-A3B sharding)");
             eprintln!("  ce-dist bench-gguf  --gguf PATH [--device cpu|gpu|hybrid] [--ngl N] [--prompt 8] [--gen 16]");
             eprintln!("  ce-dist bench-qwen4-a3b [--quant q4_k|q8_0] [--device cpu|gpu|hybrid] [--ngl 40] [--tokens 12]");
-            eprintln!("  ce-dist coordinator [--addr 0.0.0.0:8790] [--d-model 192] [--layers 4] [--quorum 2] [--trusted-keys HEX,...]");
-            eprintln!("  ce-dist worker      [--host IP:PORT,...] [--coord-port 8790] [--node name] [--device best|cpu] [--shard 0] [--rounds 3] [--local-steps 30] [--muon]");
-            eprintln!("  ce-dist stage1      [--addr 0.0.0.0:8791] [--d-model 384] [--layers 8] [--device best|cpu] [--trusted-keys HEX,...]");
-            eprintln!("  ce-dist stage0      [--stage1 IP:PORT,...] [--stage1-port 8791] [--d-model 384] [--layers 8] [--device cpu]");
+            eprintln!("  ce-dist coordinator [--addr 0.0.0.0:0] [--d-model 192] [--layers 4] [--quorum 2] [--trusted-keys HEX,...]");
+            eprintln!("  ce-dist worker      [--host EP,...] [--coord-port N] [--node name] [--device best|cpu] [--shard 0] [--rounds 3] [--local-steps 30] [--muon]");
+            eprintln!("  ce-dist stage1      [--addr 0.0.0.0:0] [--d-model 384] [--layers 8] [--device best|cpu] [--trusted-keys HEX,...]");
+            eprintln!("  ce-dist stage0      [--stage1 EP,...] [--stage1-port N] [--d-model 384] [--layers 8] [--device cpu]");
             eprintln!("  ce-dist wifi-bench  [--wifi-rtt-ms 8] [--wifi-jitter-ms 4] [--hops 6] [--draft-k 8] [--batch-users 8] [--device best|cpu]");
             eprintln!("  ce-dist arch-lab    [--device gpu|best|cpu] [--layers 12] [--d-model 1024] [--d-ff 2816] [--wifi-rtt-ms 8] [--hf-model PATH]");
             eprintln!("  ce-dist gen-image   [--device gpu|best|cpu] [--prompt TEXT] [--steps 8] [--out PATH]");

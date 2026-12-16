@@ -81,12 +81,14 @@ pub fn process_rss_mb() -> (f64, f64) {
 }
 
 pub fn cmd_qwen4_plan(args: &[String]) -> Result<()> {
-    let port = parse_usize(args, "--port", 8791) as u16;
+    let port_raw = parse_usize(args, "--port", 0);
+    let port = if port_raw > 0 { Some(port_raw as u16) } else { None };
+    let cap = parse_str(args, "--cap", "ce-ml.stage1");
     let mut cfg = Qwen4MoeConfig::qwen4_35b_a3b();
     let layers = parse_usize(args, "--layers", cfg.n_layers);
     cfg.n_layers = layers;
 
-    let peers = secure::discover_peers(port);
+    let peers = secure::discover_peers(port, Some(&cap));
     let plan = plan_emergent_shards(&cfg, &peers);
 
     println!("========================================================================");
@@ -272,7 +274,7 @@ pub fn cmd_bench_qwen4_a3b(args: &[String]) -> Result<()> {
         for (pos, stream) in listener.incoming().flatten().take(dist_tokens).enumerate() {
             let m = Arc::clone(&m_bg);
             let kv1 = Arc::clone(&kv1_bg);
-            secure::serve_conn(stream, &auth_bg, |req| {
+            secure::serve_conn(stream, &auth_bg, |req, _pk| {
                 let frame = secure::parse_stage1_frame(&req.body, d_model)?;
                 let act = dequantize_int8(frame.scale, frame.q)?;
                 let mut kvg = kv1.lock().unwrap_or_else(|e| e.into_inner());

@@ -8,7 +8,7 @@
 //! 3. **Bounds**: `MAX_BODY_BYTES`, header limits, socket timeouts, no `unwrap`/slice panics on wire data.
 //! 4. **Failover**: stage-1 peers come from `ce-scale status` (emergent discovery), never a hardcoded IP.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
@@ -22,6 +22,7 @@ pub const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_LINE_BYTES: u64 = 8 * 1024;
 pub const MAX_HEADERS: usize = 64;
 pub const MAX_SKEW_SECS: u64 = 60;
+pub const MAX_SEEN_NONCES: usize = 16_384;
 pub const MAX_ACT_ELEMS: usize = 32 * 1024 * 1024;
 pub const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -36,7 +37,9 @@ impl HttpErr {
             404 => "Not Found",
             405 => "Method Not Allowed",
             408 => "Request Timeout",
+            409 => "Conflict",
             413 => "Payload Too Large",
+            429 => "Too Many Requests",
             431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
             503 => "Service Unavailable",
@@ -199,6 +202,7 @@ pub enum AuthErr {
     Stale,
     Replay,
     BadSignature,
+    RateLimited,
 }
 
 pub fn signing_message(method: &str, path: &str, ts: u64, nonce_hex: &str, body: &[u8]) -> Vec<u8> {
@@ -236,18 +240,79 @@ pub fn sign_request_with(
     ]
 }
 
+struct ReplayCache {
+    entries: HashMap<([u8; 32], String), u64>,
+    order: VecDeque<(u64, ([u8; 32], String))>,
+    max_entries: usize,
+}
+
+impl ReplayCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Amortized O(1) expiry + bounded cap. Never grows unbounded and never evicts unexpired nonces.
+    fn check_and_insert(&mut self, pk: [u8; 32], nonce: &str, ts: u64, now: u64) -> Result<(), AuthErr> {
+        // Evict expired entries from the front of the FIFO queue (amortized O(1)).
+        while let Some(&(front_ts, _)) = self.order.front() {
+            if now.abs_diff(front_ts) > 2 * MAX_SKEW_SECS {
+                if let Some((old_ts, old_key)) = self.order.pop_front() {
+                    if self.entries.get(&old_key).copied() == Some(old_ts) {
+                        self.entries.remove(&old_key);
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        let key = (pk, nonce.to_string());
+        if self.entries.contains_key(&key) {
+            return Err(AuthErr::Replay);
+        }
+        // If still at hard capacity (all entries unexpired), do a bounded sweep once; if still full, rate-limit (429).
+        if self.entries.len() >= self.max_entries {
+            self.entries.retain(|_, t| now.abs_diff(*t) <= 2 * MAX_SKEW_SECS);
+            self.order.retain(|(t, k)| now.abs_diff(*t) <= 2 * MAX_SKEW_SECS && self.entries.contains_key(k));
+            if self.entries.len() >= self.max_entries {
+                return Err(AuthErr::RateLimited);
+            }
+        }
+        self.entries.insert(key.clone(), ts);
+        self.order.push_back((ts, key));
+        Ok(())
+    }
+}
+
 pub struct Auth {
     trusted: HashSet<[u8; 32]>,
-    seen: Mutex<HashMap<String, u64>>,
+    seen: Mutex<ReplayCache>,
 }
 
 impl Auth {
     pub fn new(trusted: impl IntoIterator<Item = [u8; 32]>) -> Result<Self, String> {
+        Self::with_replay_cap(trusted, MAX_SEEN_NONCES)
+    }
+
+    pub fn with_replay_cap(
+        trusted: impl IntoIterator<Item = [u8; 32]>,
+        max_seen: usize,
+    ) -> Result<Self, String> {
         let trusted: HashSet<[u8; 32]> = trusted.into_iter().collect();
         if trusted.is_empty() {
             return Err("no trusted keys: set CE_DIST_TRUSTED_KEYS or ~/.ce/dist-trusted-keys (run `ce-dist keygen`); refusing to serve unauthenticated".into());
         }
-        Ok(Self { trusted, seen: Mutex::new(HashMap::new()) })
+        Ok(Self {
+            trusted,
+            seen: Mutex::new(ReplayCache::new(max_seen)),
+        })
+    }
+
+    pub fn trusted_len(&self) -> usize {
+        self.trusted.len()
     }
 
     /// Trust set from `CE_DIST_TRUSTED_KEYS` (comma-separated hex) + `~/.ce/dist-trusted-keys` (one per line).
@@ -289,12 +354,9 @@ impl Auth {
         let vk = VerifyingKey::from_bytes(&pk).map_err(|_| AuthErr::Malformed)?;
         let msg = signing_message(&req.method, &req.path, ts, nonce, &req.body);
         vk.verify_strict(&msg, &Signature::from_bytes(&sig)).map_err(|_| AuthErr::BadSignature)?;
-        // Replay protection only after the signature is valid (unauthenticated callers cannot fill the cache).
+        // Bounded O(1)-amortized replay protection only after signature verification.
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.retain(|_, t| now.abs_diff(*t) <= 2 * MAX_SKEW_SECS);
-        if seen.insert(format!("{}:{}", to_hex(&pk), nonce), ts).is_some() {
-            return Err(AuthErr::Replay);
-        }
+        seen.check_and_insert(pk, nonce, ts, now)?;
         Ok(pk)
     }
 
@@ -306,6 +368,7 @@ impl Auth {
             AuthErr::Stale => HttpErr(401, "stale timestamp"),
             AuthErr::Replay => HttpErr(401, "replayed request"),
             AuthErr::BadSignature => HttpErr(401, "bad signature"),
+            AuthErr::RateLimited => HttpErr(429, "replay cache busy; retry later"),
         })
     }
 }
@@ -424,9 +487,11 @@ pub fn parse_stage1_frame(body: &[u8], expect_d: usize) -> Result<Stage1Frame<'_
 
 // ── Discovery + failover (ce-scale) ─────────────────────────────────────────
 
-/// Candidate `ip:port` list from `ce-scale status` JSON: online + approved peers, IPv4 only, deduplicated.
-/// `port` is the protocol's service port; hosts are never hardcoded.
-pub fn parse_scale_peers(status_json: &str, port: u16, exclude_name: Option<&str>) -> Vec<String> {
+/// Discover live approved peer endpoints from `ce-scale status` JSON:
+/// - If `capability` is provided, first checks `serves[]` for matching `allowed_caps` / `name` (zero hardcoded ports!).
+/// - If `port` is `Some(p)` (`p > 0`, caller-supplied, never hardcoded), also builds `ip:p` from online approved peers.
+/// - If `port` is `None`, extracts emergent peer URIs (`ce://llm/<name>`) or `pqc_endpoint` from `ce-scale status`.
+pub fn parse_scale_peers(status_json: &str, port: Option<u16>, exclude_name: Option<&str>) -> Vec<String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(status_json) else {
         return Vec::new();
     };
@@ -438,11 +503,49 @@ pub fn parse_scale_peers(status_json: &str, port: u16, exclude_name: Option<&str
         if exclude_name.is_some_and(|n| p["name"].as_str() == Some(n)) {
             continue;
         }
-        for key in ["real_ip", "cgnat_ip"] {
-            if let Some(ip) = p[key].as_str().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
-                let ep = format!("{ip}:{port}");
-                if !out.contains(&ep) {
-                    out.push(ep);
+        if let Some(port_num) = port.filter(|&n| n > 0) {
+            for key in ["real_ip", "cgnat_ip"] {
+                if let Some(ip) = p[key].as_str().and_then(|s| s.parse::<std::net::Ipv4Addr>().ok()) {
+                    let ep = format!("{ip}:{port_num}");
+                    if !out.contains(&ep) {
+                        out.push(ep);
+                    }
+                }
+            }
+        } else if let Some(ep) = p["pqc_endpoint"].as_str().filter(|s| !s.is_empty()) {
+            if !out.contains(&ep.to_string()) {
+                out.push(ep.to_string());
+            }
+        } else if let Some(name) = p["name"].as_str().filter(|s| !s.is_empty()) {
+            let uri = format!("ce://llm/{name}");
+            if !out.contains(&uri) {
+                out.push(uri);
+            }
+        }
+    }
+    out
+}
+
+/// Extract advertised service endpoints matching `capability` from `ce-scale status` `serves[]` (zero hardcoded ports!).
+pub fn parse_scale_capability_serves(status_json: &str, capability: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(status_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for s in v["serves"].as_array().into_iter().flatten() {
+        if s["enabled"].as_bool() == Some(false) {
+            continue;
+        }
+        let name_match = s["name"].as_str().is_some_and(|n| n.contains(capability));
+        let cap_match = s["allowed_caps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c.as_str().is_some_and(|cs| cs == capability || cs.starts_with(capability)));
+        if name_match || cap_match {
+            if let Some(ep) = s["listen"].as_str().or_else(|| s["target"].as_str()) {
+                if !ep.is_empty() && !out.contains(&ep.to_string()) {
+                    out.push(ep.to_string());
                 }
             }
         }
@@ -450,10 +553,26 @@ pub fn parse_scale_peers(status_json: &str, port: u16, exclude_name: Option<&str
     out
 }
 
-pub fn discover_peers(port: u16) -> Vec<String> {
+pub fn discover_peers(port: Option<u16>, capability: Option<&str>) -> Vec<String> {
     let out = std::process::Command::new("ce-scale").arg("status").output();
     match out {
-        Ok(o) if o.status.success() => parse_scale_peers(&String::from_utf8_lossy(&o.stdout), port, None),
+        Ok(o) if o.status.success() => {
+            let json = String::from_utf8_lossy(&o.stdout);
+            let mut eps = Vec::new();
+            if let Some(cap) = capability {
+                for ep in parse_scale_capability_serves(&json, cap) {
+                    if !eps.contains(&ep) {
+                        eps.push(ep);
+                    }
+                }
+            }
+            for ep in parse_scale_peers(&json, port, None) {
+                if !eps.contains(&ep) {
+                    eps.push(ep);
+                }
+            }
+            eps
+        }
         _ => Vec::new(),
     }
 }
@@ -477,11 +596,11 @@ pub fn failover<T>(
 
 pub type Routed = Result<(&'static str, Vec<u8>), HttpErr>;
 
-/// Read one request (bounded, with timeouts), authenticate it, run `handler` under `catch_unwind`,
-/// and always answer with a well-formed response. A malformed frame can never panic the server.
+/// Read one request (bounded, with timeouts), authenticate it, pass the verified Ed25519 pubkey
+/// to `handler` under `catch_unwind`, and always answer with a well-formed response.
 pub fn serve_conn<F>(stream: TcpStream, auth: &Auth, handler: F)
 where
-    F: FnOnce(&HttpReq) -> Routed,
+    F: FnOnce(&HttpReq, [u8; 32]) -> Routed,
 {
     let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
@@ -494,9 +613,11 @@ where
             if req.method == "OPTIONS" {
                 Err(HttpErr(405, "no cross-origin access"))
             } else {
-                auth.check(&req).and_then(|_| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&req)))
-                        .unwrap_or(Err(HttpErr(500, "internal error")))
+                auth.check(&req).and_then(|verified_pk| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handler(&req, verified_pk)
+                    }))
+                    .unwrap_or(Err(HttpErr(500, "internal error")))
                 })
             }
         }

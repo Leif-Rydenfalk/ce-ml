@@ -77,7 +77,7 @@ fn rt21_p0_1_fail_closed_auth_and_no_wildcard_cors() {
         peers: BTreeMap::new(),
         total_wan_bytes: 0,
         equivalent_ddp_bytes: 0,
-        pending_deltas: Vec::new(),
+        pending_deltas: BTreeMap::new(),
         quorum: 1,
     }));
 
@@ -87,7 +87,7 @@ fn rt21_p0_1_fail_closed_auth_and_no_wildcard_cors() {
     let auth_bg = Arc::clone(&auth);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten().take(7) {
-            serve_conn(stream, &auth_bg, |req| handle_coordinator_req(req, &st_bg));
+            serve_conn(stream, &auth_bg, |req, pk| handle_coordinator_req(req, pk, &st_bg));
         }
     });
 
@@ -157,7 +157,7 @@ fn rt21_p0_2_rejects_nan_and_inf_tensors_and_scales() {
         peers: BTreeMap::new(),
         total_wan_bytes: 0,
         equivalent_ddp_bytes: 0,
-        pending_deltas: Vec::new(),
+        pending_deltas: BTreeMap::new(),
         quorum: 1,
     }));
 
@@ -167,7 +167,7 @@ fn rt21_p0_2_rejects_nan_and_inf_tensors_and_scales() {
     let auth_bg = Arc::clone(&auth);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten().take(4) {
-            serve_conn(stream, &auth_bg, |req| handle_coordinator_req(req, &st_bg));
+            serve_conn(stream, &auth_bg, |req, pk| handle_coordinator_req(req, pk, &st_bg));
         }
     });
 
@@ -223,7 +223,7 @@ fn rt21_p0_3_bounds_underflow_and_zero_server_panic() {
     let auth_bg = Arc::clone(&auth);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten().take(6) {
-            serve_conn(stream, &auth_bg, |req| {
+            serve_conn(stream, &auth_bg, |req, _pk| {
                 handle_stage1_req(req, &m_bg, split, n_layers, d_model, &Device::Cpu)
             });
         }
@@ -286,13 +286,13 @@ fn rt21_p0_4_emergent_discovery_and_stage1_failover() {
     }}"#,
         ip(10), ip(11), ip(12), ip(12), ip(13), ip(14)
     );
-    let eps = parse_scale_peers(&sample_status, 8791, None);
+    let eps = parse_scale_peers(&sample_status, Some(9001), None);
     assert_eq!(
         eps,
         vec![
-            format!("{}:8791", ip(12)),
-            format!("{}:8791", ip(13)),
-            format!("{}:8791", ip(14)),
+            format!("{}:9001", ip(12)),
+            format!("{}:9001", ip(13)),
+            format!("{}:9001", ip(14)),
         ]
     );
 
@@ -329,7 +329,7 @@ fn rt21_p0_4_emergent_discovery_and_stage1_failover() {
     let auth_bg = Arc::clone(&auth);
     std::thread::spawn(move || {
         if let Ok((stream, _)) = good_listener.accept() {
-            serve_conn(stream, &auth_bg, |req| {
+            serve_conn(stream, &auth_bg, |req, _pk| {
                 handle_stage1_req(req, &m_bg, split, n_layers, d_model, &Device::Cpu)
             });
         }
@@ -373,7 +373,8 @@ fn emergent_qwen4_cluster_sharding_uses_zero_hardcoded_endpoints() {
     }}"#,
         ip(10), ip(20), ip(30)
     );
-    let peers = parse_scale_peers(&sample_status, 8791, None);
+    let peers = parse_scale_peers(&sample_status, None, None);
+    assert_eq!(peers, vec!["ce://llm/node-a", "ce://llm/node-b"]);
     let plan = crate::qwen4_cluster::plan_emergent_shards(&cfg, &peers);
     assert_eq!(plan.len(), 3); // local + 2 online approved peers
     assert_eq!(plan.first().unwrap().start_layer, 0);
@@ -383,4 +384,135 @@ fn emergent_qwen4_cluster_sharding_uses_zero_hardcoded_endpoints() {
     for s in &plan {
         assert_eq!(s.int8_hop_bytes, 16 + cfg.d_model);
     }
+}
+
+// ── RT-31 Wave-4 P0 Regressions: Quorum Bypass, Replay Cache DoS, Zero Hardcoded Ports ──
+
+#[test]
+fn rt31_single_key_cannot_bypass_quorum_or_spoof_peers() {
+    let sk1 = test_key(0x61);
+    let sk2 = test_key(0x62);
+    let auth = Arc::new(
+        Auth::new([
+            *sk1.verifying_key().as_bytes(),
+            *sk2.verifying_key().as_bytes(),
+        ])
+        .unwrap(),
+    );
+    let state = Arc::new(Mutex::new(CoordinatorState {
+        d_model: 32,
+        n_layers: 1,
+        weights: vec![1.0, 2.0, 3.0, 4.0],
+        outer_vel: vec![0.0; 4],
+        global_round: 0,
+        outer_lr: 0.5,
+        outer_beta: 0.9,
+        peers: BTreeMap::new(),
+        total_wan_bytes: 0,
+        equivalent_ddp_bytes: 0,
+        pending_deltas: BTreeMap::new(),
+        quorum: 2,
+    }));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_bg = Arc::clone(&state);
+    let auth_bg = Arc::clone(&auth);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten().take(3) {
+            serve_conn(stream, &auth_bg, |req, pk| handle_coordinator_req(req, pk, &st_bg));
+        }
+    });
+
+    let make_delta = |spoof_name: &str| {
+        let meta = format!(r#"{{"node":"{spoof_name}","device":"cpu","local_steps":1,"local_loss":0.2}}"#);
+        let mut p = Vec::new();
+        p.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        p.extend_from_slice(meta.as_bytes());
+        p.extend_from_slice(&0.01f32.to_le_bytes());
+        p.extend_from_slice(&[1u8, 2, 3, 4]);
+        p
+    };
+
+    let now = now_secs();
+    // 1. Key 1 submits once with spoofed node name -> 200 OK, pending=1, round still 0
+    let r1 = raw_http_exchange(
+        addr,
+        &build_raw_signed_http(&sk1, "POST", "/api/alice/push_delta", &make_delta("spoof-1"), now, "bb00000000000001"),
+    );
+    assert!(r1.starts_with("HTTP/1.1 200"), "1st push must succeed: {r1}");
+
+    // 2. Key 1 tries to bypass quorum=2 with a different spoofed node name -> MUST be 409 Conflict!
+    let r2 = raw_http_exchange(
+        addr,
+        &build_raw_signed_http(&sk1, "POST", "/api/alice/push_delta", &make_delta("spoof-2"), now, "bb00000000000002"),
+    );
+    assert!(r2.starts_with("HTTP/1.1 409"), "duplicate key in round must be 409: {r2}");
+    {
+        let g = state.lock().unwrap();
+        assert_eq!(g.global_round, 0, "single key must NOT advance quorum=2 round");
+        assert_eq!(g.peers.len(), 1, "spoofed node names must NOT grow peers map");
+        let pinfo = g.peers.values().next().unwrap();
+        assert!(pinfo.node.starts_with("ed25519:"), "peer id must be authenticated key fingerprint, got {}", pinfo.node);
+    }
+
+    // 3. Distinct Key 2 submits -> quorum=2 reached legitimately, round advances to 1!
+    let r3 = raw_http_exchange(
+        addr,
+        &build_raw_signed_http(&sk2, "POST", "/api/alice/push_delta", &make_delta("worker-2"), now, "bb00000000000003"),
+    );
+    assert!(r3.starts_with("HTTP/1.1 200"), "2nd distinct key must succeed: {r3}");
+    let g = state.lock().unwrap();
+    assert_eq!(g.global_round, 1);
+    assert_eq!(g.peers.len(), 2);
+}
+
+#[test]
+fn rt31_auth_seen_cache_is_bounded_and_expires_in_o1() {
+    let sk = test_key(0x77);
+    let auth = Auth::with_replay_cap([*sk.verifying_key().as_bytes()], 4).unwrap();
+    let base_now = 1_800_000_000u64;
+
+    let make_req = |ts: u64, nonce: &str| {
+        let headers: Vec<(String, String)> = sign_request_with(&sk, "GET", "/api/alice/status", b"", ts, nonce)
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        HttpReq {
+            method: "GET".into(),
+            path: "/api/alice/status".into(),
+            headers,
+            body: Vec::new(),
+        }
+    };
+
+    for i in 0..4u64 {
+        let req = make_req(base_now, &format!("cc0000000000000{i}"));
+        assert!(auth.verify(&req, base_now).is_ok());
+    }
+    // 5th unique nonce within the same window hits hard cap -> RateLimited (429), no unbounded growth!
+    let req_cap = make_req(base_now, "cc00000000000009");
+    assert_eq!(auth.verify(&req_cap, base_now), Err(AuthErr::RateLimited));
+
+    // Once window expires (> 2 * MAX_SKEW_SECS), front entries evict in O(1) and fresh requests pass!
+    let later = base_now + 2 * MAX_SKEW_SECS + 5;
+    let req_fresh = make_req(later, "dd00000000000001");
+    assert!(auth.verify(&req_fresh, later).is_ok());
+}
+
+#[test]
+fn rt31_capability_discovery_has_zero_hardcoded_ports() {
+    let ep_a = format!("{}:49152", std::net::Ipv4Addr::new(192, 0, 2, 50));
+    let ep_b = format!("{}:49153", std::net::Ipv4Addr::new(192, 0, 2, 51));
+    let status = format!(
+        r#"{{
+        "ok": true,
+        "serves": [
+            {{"name": "ce-ml.stage1", "listen": "{ep_a}", "allowed_caps": ["ce-ml.stage1"], "enabled": true}},
+            {{"name": "disabled-svc", "listen": "{ep_b}", "allowed_caps": ["ce-ml.stage1"], "enabled": false}}
+        ]
+    }}"#
+    );
+    let eps = parse_scale_capability_serves(&status, "ce-ml.stage1");
+    assert_eq!(eps, vec![ep_a]);
 }

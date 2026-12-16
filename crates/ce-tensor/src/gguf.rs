@@ -408,10 +408,19 @@ impl GgufFile {
         if version < 2 || version > 3 {
             return Err(TensorError::InvalidArg(format!("unsupported GGUF version {version}")));
         }
+        const MAX_GGUF_KV: usize = 65_536;
+        const MAX_GGUF_TENSORS: usize = 131_072;
+        const MAX_GGUF_ALIGNMENT: usize = 65_536;
+
         let n_tensors = usize::try_from(r.u64()?)
             .map_err(|_| TensorError::InvalidArg("GGUF n_tensors overflow".into()))?;
         let n_kv = usize::try_from(r.u64()?)
             .map_err(|_| TensorError::InvalidArg("GGUF n_kv overflow".into()))?;
+        if n_tensors > MAX_GGUF_TENSORS || n_kv > MAX_GGUF_KV {
+            return Err(TensorError::InvalidArg(format!(
+                "GGUF header counts out of bounds (n_tensors={n_tensors}, n_kv={n_kv})"
+            )));
+        }
 
         let mut metadata = HashMap::with_capacity(n_kv.min(4096));
         for _ in 0..n_kv {
@@ -422,9 +431,32 @@ impl GgufFile {
         }
 
         let alignment = match metadata.get("general.alignment") {
-            Some(GgufValue::U32(a)) if *a > 0 => *a as usize,
-            Some(GgufValue::U64(a)) if *a > 0 => *a as usize,
-            _ => 32usize,
+            None => 32usize,
+            Some(GgufValue::U32(a)) => {
+                let a = *a as usize;
+                if a == 0 || a > MAX_GGUF_ALIGNMENT || !a.is_power_of_two() {
+                    return Err(TensorError::InvalidArg(format!(
+                        "invalid GGUF general.alignment {a} (must be power of 2 in 1..={MAX_GGUF_ALIGNMENT})"
+                    )));
+                }
+                a
+            }
+            Some(GgufValue::U64(a)) => {
+                let a = usize::try_from(*a).map_err(|_| {
+                    TensorError::InvalidArg(format!("GGUF general.alignment overflow: {a}"))
+                })?;
+                if a == 0 || a > MAX_GGUF_ALIGNMENT || !a.is_power_of_two() {
+                    return Err(TensorError::InvalidArg(format!(
+                        "invalid GGUF general.alignment {a} (must be power of 2 in 1..={MAX_GGUF_ALIGNMENT})"
+                    )));
+                }
+                a
+            }
+            Some(other) => {
+                return Err(TensorError::InvalidArg(format!(
+                    "invalid GGUF general.alignment type: {other:?}"
+                )));
+            }
         };
 
         let mut raw_infos = Vec::with_capacity(n_tensors.min(16384));
@@ -436,10 +468,14 @@ impl GgufFile {
             }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
-                dims.push(
-                    usize::try_from(r.u64()?)
-                        .map_err(|_| TensorError::InvalidArg("GGUF dim overflow".into()))?,
-                );
+                let d = usize::try_from(r.u64()?)
+                    .map_err(|_| TensorError::InvalidArg("GGUF dim overflow".into()))?;
+                if d == 0 {
+                    return Err(TensorError::InvalidArg(format!(
+                        "zero dimension in GGUF tensor `{name}`"
+                    )));
+                }
+                dims.push(d);
             }
             let tt = GgmlType::from_u32(r.u32()?)?;
             let rel_offset = usize::try_from(r.u64()?)
@@ -453,7 +489,17 @@ impl GgufFile {
         }
 
         let rem = r.pos % alignment;
-        let data_offset = if rem == 0 { r.pos } else { r.pos + (alignment - rem) };
+        let pad = if rem == 0 { 0 } else { alignment - rem };
+        let data_offset = r
+            .pos
+            .checked_add(pad)
+            .ok_or_else(|| TensorError::InvalidArg("GGUF data_offset overflow".into()))?;
+        if data_offset > buf.len() {
+            return Err(TensorError::InvalidArg(format!(
+                "GGUF data_offset {data_offset} exceeds file length {}",
+                buf.len()
+            )));
+        }
 
         let mut tensors = HashMap::with_capacity(raw_infos.len());
         for (name, dims, ggml_type, rel_offset, byte_len) in raw_infos {
@@ -1496,5 +1542,48 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(max_diff_v < 1e-3, "Real Qwen3-4B Q6_K CPU vs GPU diff: {max_diff_v}");
         }
+    }
+
+    #[test]
+    fn rt31_gguf_rejects_alignment_overflow_and_zero_dims() {
+        let tmp_dir = std::env::temp_dir();
+
+        // Helper to write a GGUF string
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+
+        // 1. general.alignment = u64::MAX must be rejected (no data_offset overflow)
+        let mut g1 = Vec::new();
+        g1.extend_from_slice(b"GGUF");
+        g1.extend_from_slice(&3u32.to_le_bytes());
+        g1.extend_from_slice(&0u64.to_le_bytes()); // n_tensors = 0
+        g1.extend_from_slice(&1u64.to_le_bytes()); // n_kv = 1
+        push_str(&mut g1, "general.alignment");
+        g1.extend_from_slice(&10u32.to_le_bytes()); // U64
+        g1.extend_from_slice(&u64::MAX.to_le_bytes());
+        let p1 = tmp_dir.join("rt31_bad_align_max.gguf");
+        std::fs::write(&p1, &g1).unwrap();
+        assert!(GgufFile::open_mmap(&p1).is_err());
+        let _ = std::fs::remove_file(&p1);
+
+        // 2. dims = [0, 1024] must be rejected
+        let mut g2 = Vec::new();
+        g2.extend_from_slice(b"GGUF");
+        g2.extend_from_slice(&3u32.to_le_bytes());
+        g2.extend_from_slice(&1u64.to_le_bytes()); // n_tensors = 1
+        g2.extend_from_slice(&0u64.to_le_bytes()); // n_kv = 0
+        push_str(&mut g2, "evil.weight");
+        g2.extend_from_slice(&2u32.to_le_bytes()); // n_dims = 2
+        g2.extend_from_slice(&0u64.to_le_bytes()); // dim[0] = 0!
+        g2.extend_from_slice(&1024u64.to_le_bytes()); // dim[1] = 1024
+        g2.extend_from_slice(&0u32.to_le_bytes()); // F32
+        g2.extend_from_slice(&0u64.to_le_bytes()); // offset = 0
+        g2.resize(g2.len() + 64, 0);
+        let p2 = tmp_dir.join("rt31_zero_dim.gguf");
+        std::fs::write(&p2, &g2).unwrap();
+        assert!(GgufFile::open_mmap(&p2).is_err());
+        let _ = std::fs::remove_file(&p2);
     }
 }

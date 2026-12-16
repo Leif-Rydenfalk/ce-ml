@@ -254,7 +254,18 @@ impl VarMap {
     }
 
     /// Load parameters from an in-memory `.ceml` byte slice (works on Native AND Browser WASM!).
+    /// Strictly bounded against untrusted OOM/overflow/panic inputs (RT-31).
     pub fn load_bytes(&self, bytes: &[u8]) -> Result<serde_json::Value> {
+        const MAX_CEML_META_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_CEML_TENSORS: usize = 65_536;
+        const MAX_CEML_NAME_BYTES: usize = 4 * 1024;
+        const MAX_CEML_RANK: usize = 16;
+        const MAX_CEML_TENSOR_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+        let remaining = |r: &std::io::Cursor<&[u8]>| -> usize {
+            bytes.len().saturating_sub(r.position() as usize)
+        };
+
         let mut r = std::io::Cursor::new(bytes);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -264,35 +275,88 @@ impl VarMap {
             ));
         }
 
-        let meta_len = read_u64(&mut r)? as usize;
+        let meta_len_u64 = read_u64(&mut r)?;
+        let meta_len = usize::try_from(meta_len_u64)
+            .map_err(|_| TensorError::InvalidArg("checkpoint meta_len overflow".into()))?;
+        if meta_len > MAX_CEML_META_BYTES || meta_len > remaining(&r) {
+            return Err(TensorError::InvalidArg(format!(
+                "checkpoint meta_len {meta_len} exceeds limit or remaining bytes ({})",
+                remaining(&r)
+            )));
+        }
         let mut meta_bytes = vec![0u8; meta_len];
         r.read_exact(&mut meta_bytes)?;
         let metadata: serde_json::Value = serde_json::from_slice(&meta_bytes)
             .map_err(|e| TensorError::InvalidArg(format!("metadata deserialize error: {e}")))?;
 
-        let count = read_u64(&mut r)? as usize;
-        let map = self.params.read().unwrap();
+        let count_u64 = read_u64(&mut r)?;
+        let count = usize::try_from(count_u64)
+            .map_err(|_| TensorError::InvalidArg("checkpoint tensor count overflow".into()))?;
+        if count > MAX_CEML_TENSORS {
+            return Err(TensorError::InvalidArg(format!(
+                "checkpoint tensor count {count} exceeds limit {MAX_CEML_TENSORS}"
+            )));
+        }
+        let map = self.params.read().unwrap_or_else(|e| e.into_inner());
 
         for _ in 0..count {
             let name_len = read_u32(&mut r)? as usize;
+            if name_len == 0 || name_len > MAX_CEML_NAME_BYTES || name_len > remaining(&r) {
+                return Err(TensorError::InvalidArg(format!(
+                    "checkpoint invalid tensor name_len {name_len}"
+                )));
+            }
             let mut name_bytes = vec![0u8; name_len];
             r.read_exact(&mut name_bytes)?;
             let name = String::from_utf8(name_bytes)
                 .map_err(|e| TensorError::InvalidArg(format!("invalid utf8 tensor name: {e}")))?;
 
             let rank = read_u32(&mut r)? as usize;
+            if rank > MAX_CEML_RANK || rank.saturating_mul(8) > remaining(&r) {
+                return Err(TensorError::InvalidArg(format!(
+                    "checkpoint invalid tensor rank {rank} for `{name}`"
+                )));
+            }
             let mut dims = Vec::with_capacity(rank);
             for _ in 0..rank {
-                dims.push(read_u64(&mut r)? as usize);
+                let d = usize::try_from(read_u64(&mut r)?)
+                    .map_err(|_| TensorError::InvalidArg("checkpoint dim overflow".into()))?;
+                dims.push(d);
+            }
+            let shape_numel = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| TensorError::InvalidArg(format!("checkpoint shape overflow for `{name}`")))?;
+
+            let numel_u64 = read_u64(&mut r)?;
+            let numel = usize::try_from(numel_u64)
+                .map_err(|_| TensorError::InvalidArg("checkpoint numel overflow".into()))?;
+            if numel != shape_numel {
+                return Err(TensorError::InvalidArg(format!(
+                    "checkpoint numel {numel} != shape product {shape_numel} for `{name}`"
+                )));
+            }
+            let byte_len = numel
+                .checked_mul(4)
+                .ok_or_else(|| TensorError::InvalidArg("checkpoint numel*4 overflow".into()))?;
+            if byte_len > MAX_CEML_TENSOR_BYTES || byte_len > remaining(&r) {
+                return Err(TensorError::InvalidArg(format!(
+                    "checkpoint tensor `{name}` byte_len {byte_len} exceeds limit or remaining bytes ({})",
+                    remaining(&r)
+                )));
             }
             let shape = Shape::new(dims);
-
-            let numel = read_u64(&mut r)? as usize;
-            let mut raw_bytes = vec![0u8; numel * 4];
+            let mut raw_bytes = vec![0u8; byte_len];
             r.read_exact(&mut raw_bytes)?;
             let mut floats = Vec::with_capacity(numel);
             for chunk in raw_bytes.chunks_exact(4) {
-                floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return Err(TensorError::InvalidArg(format!(
+                        "checkpoint tensor `{name}` contains non-finite float"
+                    )));
+                }
+                floats.push(v);
             }
 
             if let Some(param) = map.get(&name) {
@@ -311,6 +375,7 @@ impl VarMap {
 
     /// Read just the JSON metadata from an in-memory `.ceml` byte slice.
     pub fn read_metadata_bytes(bytes: &[u8]) -> Result<serde_json::Value> {
+        const MAX_CEML_META_BYTES: usize = 16 * 1024 * 1024;
         let mut r = std::io::Cursor::new(bytes);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -319,7 +384,14 @@ impl VarMap {
                 "invalid checkpoint magic header".into(),
             ));
         }
-        let meta_len = read_u64(&mut r)? as usize;
+        let meta_len = usize::try_from(read_u64(&mut r)?)
+            .map_err(|_| TensorError::InvalidArg("metadata length overflow".into()))?;
+        let rem = bytes.len().saturating_sub(r.position() as usize);
+        if meta_len > MAX_CEML_META_BYTES || meta_len > rem {
+            return Err(TensorError::InvalidArg(format!(
+                "metadata length {meta_len} exceeds limit or remaining bytes ({rem})"
+            )));
+        }
         let mut meta_bytes = vec![0u8; meta_len];
         r.read_exact(&mut meta_bytes)?;
         serde_json::from_slice(&meta_bytes)
@@ -328,7 +400,9 @@ impl VarMap {
 
     /// Read just the JSON metadata from a `.ceml` checkpoint without loading weights.
     pub fn read_metadata<P: AsRef<Path>>(path: P) -> Result<serde_json::Value> {
+        const MAX_CEML_META_BYTES: usize = 16 * 1024 * 1024;
         let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
         let mut r = BufReader::new(file);
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -337,7 +411,15 @@ impl VarMap {
                 "invalid checkpoint magic header".into(),
             ));
         }
-        let meta_len = read_u64(&mut r)? as usize;
+        let meta_len_u64 = read_u64(&mut r)?;
+        let rem = file_len.saturating_sub(16);
+        let meta_len = usize::try_from(meta_len_u64)
+            .map_err(|_| TensorError::InvalidArg("metadata length overflow".into()))?;
+        if meta_len > MAX_CEML_META_BYTES || meta_len_u64 > rem {
+            return Err(TensorError::InvalidArg(format!(
+                "metadata length {meta_len_u64} exceeds limit or file size ({rem})"
+            )));
+        }
         let mut meta_bytes = vec![0u8; meta_len];
         r.read_exact(&mut meta_bytes)?;
         serde_json::from_slice(&meta_bytes)
@@ -393,5 +475,70 @@ impl VarBuilder {
             format!("{}.{name}", self.prefix)
         };
         self.varmap.get_or_init(&full, shape, init)
+    }
+}
+
+#[cfg(test)]
+mod rt31_tests {
+    use super::*;
+
+    #[test]
+    fn rt31_untrusted_ceml_rejects_oom_overflow_and_nan() {
+        let vm = VarMap::with_seed(Device::Cpu, 1);
+
+        // 1. meta_len = u64::MAX must return Err without allocating
+        let mut bad_meta = Vec::new();
+        bad_meta.extend_from_slice(CHECKPOINT_MAGIC);
+        bad_meta.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(vm.load_bytes(&bad_meta).is_err());
+        assert!(VarMap::read_metadata_bytes(&bad_meta).is_err());
+
+        // 2. name_len = u32::MAX must return Err without allocating
+        let mut bad_name = Vec::new();
+        bad_name.extend_from_slice(CHECKPOINT_MAGIC);
+        bad_name.extend_from_slice(&2u64.to_le_bytes());
+        bad_name.extend_from_slice(b"{}");
+        bad_name.extend_from_slice(&1u64.to_le_bytes()); // count = 1
+        bad_name.extend_from_slice(&u32::MAX.to_le_bytes()); // name_len = u32::MAX
+        assert!(vm.load_bytes(&bad_name).is_err());
+
+        // 3. rank = u32::MAX must return Err without allocating
+        let mut bad_rank = Vec::new();
+        bad_rank.extend_from_slice(CHECKPOINT_MAGIC);
+        bad_rank.extend_from_slice(&2u64.to_le_bytes());
+        bad_rank.extend_from_slice(b"{}");
+        bad_rank.extend_from_slice(&1u64.to_le_bytes());
+        bad_rank.extend_from_slice(&1u32.to_le_bytes());
+        bad_rank.push(b'w');
+        bad_rank.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(vm.load_bytes(&bad_rank).is_err());
+
+        // 4. numel * 4 overflow (numel = u64::MAX / 2)
+        let mut bad_numel = Vec::new();
+        bad_numel.extend_from_slice(CHECKPOINT_MAGIC);
+        bad_numel.extend_from_slice(&2u64.to_le_bytes());
+        bad_numel.extend_from_slice(b"{}");
+        bad_numel.extend_from_slice(&1u64.to_le_bytes());
+        bad_numel.extend_from_slice(&1u32.to_le_bytes());
+        bad_numel.push(b'w');
+        bad_numel.extend_from_slice(&1u32.to_le_bytes()); // rank = 1
+        bad_numel.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // dim[0]
+        bad_numel.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // numel
+        assert!(vm.load_bytes(&bad_numel).is_err());
+
+        // 5. NaN weight inside valid-sized tensor must be rejected
+        let mut nan_ckpt = Vec::new();
+        nan_ckpt.extend_from_slice(CHECKPOINT_MAGIC);
+        nan_ckpt.extend_from_slice(&2u64.to_le_bytes());
+        nan_ckpt.extend_from_slice(b"{}");
+        nan_ckpt.extend_from_slice(&1u64.to_le_bytes());
+        nan_ckpt.extend_from_slice(&1u32.to_le_bytes());
+        nan_ckpt.push(b'w');
+        nan_ckpt.extend_from_slice(&1u32.to_le_bytes());
+        nan_ckpt.extend_from_slice(&2u64.to_le_bytes());
+        nan_ckpt.extend_from_slice(&2u64.to_le_bytes());
+        nan_ckpt.extend_from_slice(&1.0f32.to_le_bytes());
+        nan_ckpt.extend_from_slice(&f32::NAN.to_le_bytes());
+        assert!(vm.load_bytes(&nan_ckpt).is_err());
     }
 }
