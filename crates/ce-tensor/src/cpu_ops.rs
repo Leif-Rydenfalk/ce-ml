@@ -607,6 +607,37 @@ pub fn rope_op(
     Ok(RawTensor::from_cpu_arc(Arc::new(y), x.shape.clone()))
 }
 
+pub fn rope_batch_positions(
+    x: &RawTensor,
+    cos: &RawTensor,
+    sin: &RawTensor,
+    b: usize,
+    h: usize,
+    half_d: usize,
+    pos_offsets: &[usize],
+) -> Result<RawTensor> {
+    let xs = x.as_cpu_slice()?;
+    let cs = cos.as_cpu_slice()?;
+    let ss = sin.as_cpu_slice()?;
+    let d = half_d * 2;
+    let mut y = vec![0.0f32; xs.len()];
+    for bi in 0..b {
+        let cs_base = pos_offsets[bi] * half_d;
+        for hi in 0..h {
+            let base = (bi * h + hi) * d;
+            for i in 0..half_d {
+                let x0 = xs[base + i];
+                let x1 = xs[base + i + half_d];
+                let c = cs[cs_base + i];
+                let s = ss[cs_base + i];
+                y[base + i] = x0 * c - x1 * s;
+                y[base + i + half_d] = x0 * s + x1 * c;
+            }
+        }
+    }
+    Ok(RawTensor::from_cpu_arc(Arc::new(y), x.shape.clone()))
+}
+
 pub fn embedding_fwd(table: &RawTensor, indices: &[u32], out_shape: Shape) -> Result<RawTensor> {
     let ts = table.as_cpu_slice()?;
     let vocab = table.shape.dims()[0];

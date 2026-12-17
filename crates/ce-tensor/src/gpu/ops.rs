@@ -615,6 +615,50 @@ pub fn rope_op(
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct RopeBatchPosParams {
+    b: u32,
+    h: u32,
+    half_d: u32,
+    _p0: u32,
+    pos: [[u32; 4]; 4],
+}
+
+/// Apply RoPE across `B <= 16` simultaneous agents `[B, H, 1, D]` with distinct per-agent
+/// `pos_offsets[0..B]` in ONE single GPU dispatch!
+pub fn rope_batch_positions(
+    gpu: &GpuContext,
+    x: &GpuBuffer,
+    cos: &GpuBuffer,
+    sin: &GpuBuffer,
+    b: usize,
+    h: usize,
+    half_d: usize,
+    pos_offsets: &[usize],
+) -> Arc<GpuBuffer> {
+    let y = gpu.alloc_f32(b * h * half_d * 2);
+    let mut pos = [[0u32; 4]; 4];
+    for (i, &p) in pos_offsets.iter().take(16).enumerate() {
+        pos[i / 4][i % 4] = p as u32;
+    }
+    let params = RopeBatchPosParams {
+        b: b as u32,
+        h: h as u32,
+        half_d: half_d as u32,
+        _p0: 0,
+        pos,
+    };
+    gpu.dispatch(
+        "rope_batch_pos_op",
+        kernels::ROPE_BATCH_POS_OP,
+        &[x, cos, sin, &y],
+        &params,
+        (div_ceil_u32(b * h * half_d, 256), 1, 1),
+    );
+    y
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct EmbeddingParams {
     n_tokens: u32,
     dim: u32,
@@ -838,6 +882,15 @@ pub fn slice_axis(
     out_dims[axis] = len;
     let out_shape = Shape::new(out_dims);
     let dst = gpu.alloc_f32(out_shape.numel());
+
+    // Fast hardware-DMA path for contiguous axis-0 slices (e.g. [B, H, 1, D] -> [1, H, 1, D]):
+    // Zero compute pipeline switch, zero uniform buffer, zero bind-group allocation!
+    if outer == 1 {
+        let src_off = (start * inner * 4) as u64;
+        let byte_len = (len * inner * 4) as u64;
+        gpu.copy_sub_buffer(src, src_off, &dst, 0, byte_len);
+        return (dst, out_shape);
+    }
 
     let params = SliceAxisParams {
         outer: outer as u32,

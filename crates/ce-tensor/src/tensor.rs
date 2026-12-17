@@ -752,6 +752,15 @@ impl Tensor {
         ))
     }
 
+    /// Apply RoPE across `B <= 16` heterogeneous-position agents `[B, H, 1, D]` in ONE GPU dispatch.
+    pub fn rope_batch_positions(&self, cos: &Tensor, sin: &Tensor, pos_offsets: &[usize]) -> Result<Self> {
+        let x = self.raw();
+        let c = cos.raw();
+        let s = sin.raw();
+        let y = raw_ops::rope_batch_positions(&x, &c, &s, pos_offsets)?;
+        Ok(Self::from_raw(y, false))
+    }
+
     /// Token embedding lookup from `self: [V, D]` given token `indices` of shape `idx_shape`.
     pub fn embedding(&self, indices: &[u32], idx_shape: impl Into<Shape>) -> Result<Self> {
         let table = self.raw();

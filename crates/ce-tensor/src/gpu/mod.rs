@@ -507,6 +507,29 @@ impl GpuContext {
         }
     }
 
+    /// Copy a contiguous byte sub-range between two GPU buffers in the active command batch
+    /// using the hardware DMA engine (zero compute dispatch, zero bind-group allocation!).
+    pub fn copy_sub_buffer(
+        &self,
+        src: &GpuBuffer,
+        src_offset: u64,
+        dst: &GpuBuffer,
+        dst_offset: u64,
+        byte_len: u64,
+    ) {
+        if byte_len == 0 {
+            return;
+        }
+        let mut batch = self.batch.lock().unwrap();
+        let encoder = batch.encoder.get_or_insert_with(|| {
+            self.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ce-tensor-batch"),
+                })
+        });
+        encoder.copy_buffer_to_buffer(src.raw(), src_offset, dst.raw(), dst_offset, byte_len);
+    }
+
     /// Submit all queued compute commands to the GPU queue.
     pub fn flush(&self) {
         let mut batch = self.batch.lock().unwrap();

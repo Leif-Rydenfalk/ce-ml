@@ -325,6 +325,40 @@ pub fn rope_op(
     }
 }
 
+pub fn rope_batch_positions(
+    x: &RawTensor,
+    cos: &RawTensor,
+    sin: &RawTensor,
+    pos_offsets: &[usize],
+) -> Result<RawTensor> {
+    check_same_device(x, cos)?;
+    check_same_device(x, sin)?;
+    let dims = x.shape.dims();
+    if dims.len() != 4 || dims[2] != 1 || dims[3] % 2 != 0 || dims[0] != pos_offsets.len() || dims[0] > 16 {
+        return Err(TensorError::InvalidShape(format!(
+            "rope_batch_positions expects [B<=16, H, 1, even D] matching pos_offsets.len()={}, got {}",
+            pos_offsets.len(),
+            x.shape
+        )));
+    }
+    let (b, h, half_d) = (dims[0], dims[1], dims[3] / 2);
+    let max_pos = pos_offsets.iter().copied().max().unwrap_or(0);
+    if cos.shape.dims().len() != 2 || cos.shape.dims()[0] <= max_pos || cos.shape.dims()[1] != half_d {
+        return Err(TensorError::ShapeMismatch {
+            expected: format!("[> {max_pos}, {half_d}]"),
+            got: cos.shape.to_string(),
+        });
+    }
+    match (&x.device, &x.storage, &cos.storage, &sin.storage) {
+        (Device::Cpu, _, _, _) => cpu_ops::rope_batch_positions(x, cos, sin, b, h, half_d, pos_offsets),
+        (Device::Gpu(ctx), Storage::Gpu(xb), Storage::Gpu(cb), Storage::Gpu(sb)) => {
+            let out = gpu_ops::rope_batch_positions(ctx, xb, cb, sb, b, h, half_d, pos_offsets);
+            Ok(RawTensor::from_gpu_buf(out, x.shape.clone(), x.device.clone()))
+        }
+        _ => Err(TensorError::Gpu("storage/device mismatch".into())),
+    }
+}
+
 pub fn embedding_fwd(
     table: &RawTensor,
     indices: &[u32],

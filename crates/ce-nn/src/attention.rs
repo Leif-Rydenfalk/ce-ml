@@ -54,6 +54,11 @@ impl RotaryEmbedding {
     pub fn apply(&self, x: &Tensor, pos_offset: usize) -> Result<Tensor> {
         x.rope(&self.cos, &self.sin, pos_offset)
     }
+
+    /// Fused single-dispatch RoPE across `B <= 16` heterogeneous-position agents `[B, H, 1, D]`.
+    pub fn apply_batch_positions(&self, x: &Tensor, pos_offsets: &[usize]) -> Result<Tensor> {
+        x.rope_batch_positions(&self.cos, &self.sin, pos_offsets)
+    }
 }
 
 /// Per-layer key/value cache storing tensors of shape `[B, n_kv_heads, cached_len, head_dim]`.
@@ -405,11 +410,11 @@ impl MultiHeadAttention {
         }
         let scale = 1.0 / (self.head_dim as f32).sqrt();
         // Because t_q == 1, [B, 1, H*D_h] is bit-for-bit contiguous with [B, H, 1, D_h] (zero permute!).
-        let q_all = self
+        let mut q_all = self
             .q_proj
             .forward(x.clone())?
             .reshape_exact([b, self.n_heads, 1, self.head_dim])?;
-        let k_all = self
+        let mut k_all = self
             .k_proj
             .forward(x.clone())?
             .reshape_exact([b, self.n_kv_heads, 1, self.head_dim])?;
@@ -418,15 +423,25 @@ impl MultiHeadAttention {
             .forward(x.clone())?
             .reshape_exact([b, self.n_kv_heads, 1, self.head_dim])?;
 
+        let batched_rope = self.rope.is_some() && b <= 16;
+        if batched_rope {
+            let pos_offsets: Vec<usize> = caches.iter().map(|c| c.seq_len()).collect();
+            let rope = self.rope.as_ref().unwrap();
+            q_all = rope.apply_batch_positions(&q_all, &pos_offsets)?;
+            k_all = rope.apply_batch_positions(&k_all, &pos_offsets)?;
+        }
+
         let mut outs = Vec::with_capacity(b);
         for (i, cache) in caches.iter_mut().enumerate() {
             let pos_offset = cache.seq_len();
             let mut qi = q_all.slice(0, i, 1)?;
             let mut ki = k_all.slice(0, i, 1)?;
             let vi = v_all.slice(0, i, 1)?;
-            if let Some(rope) = &self.rope {
-                qi = rope.apply(&qi, pos_offset)?;
-                ki = rope.apply(&ki, pos_offset)?;
+            if !batched_rope {
+                if let Some(rope) = &self.rope {
+                    qi = rope.apply(&qi, pos_offset)?;
+                    ki = rope.apply(&ki, pos_offset)?;
+                }
             }
             cache.append(&ki, &vi)?;
             let ctx_i = cache

@@ -888,6 +888,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 /// Rotary Positional Embedding (RoPE) forward and backward on `[B, H, T, D]` with `cos/sin: [MaxT, D/2]`.
+pub const ROPE_BATCH_POS_OP: &str = r#"
+struct Params {
+    b: u32,
+    h: u32,
+    half_d: u32,
+    _p0: u32,
+    pos: array<vec4<u32>, 4>,
+}
+
+@group(0) @binding(0) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> cos_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> sin_buf: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y_buf: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = p.b * p.h * p.half_d;
+    if (idx >= total) { return; }
+
+    let i = idx % p.half_d;
+    let bh = idx / p.half_d;
+    let bi = bh / p.h;
+    let pos_off = p.pos[bi >> 2u][bi & 3u];
+
+    let d = p.half_d * 2u;
+    let base = bh * d;
+    let x0 = x_buf[base + i];
+    let x1 = x_buf[base + i + p.half_d];
+
+    let cs_idx = pos_off * p.half_d + i;
+    let c = cos_buf[cs_idx];
+    let s = sin_buf[cs_idx];
+
+    y_buf[base + i] = x0 * c - x1 * s;
+    y_buf[base + i + p.half_d] = x0 * s + x1 * c;
+}
+"#;
+
 pub const ROPE_OP: &str = r#"
 struct Params {
     bh: u32,
