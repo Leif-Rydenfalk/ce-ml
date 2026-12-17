@@ -604,6 +604,22 @@ struct QuestCpuBlock {
     len: usize,
 }
 
+/// Exact shift-and-scale Smooth-WHT diagonal whitening statistics `[h_kv * d]`.
+/// Eliminates BOTH constant low-freq `k/v_proj.bias` AND high-freq RoPE-oscillating
+/// channel outliers (e.g. Qwen2/Qwen2.5 `±214` `k_proj.bias`) BEFORE WHT-INT4 quantization
+/// while preserving mathematically EXACT attention:
+/// - `q_tilde = q * s_k`, `k_tilde = (k - mu_k) / s_k` => `softmax(q_tilde . k_tilde) == softmax(q . k)`
+/// - `v_tilde = (v - mu_v) / s_v`, `out = out_tilde * s_v + mu_v` => exact linear identity (`sum alpha_t = 1`).
+#[derive(Debug, Clone)]
+struct BasinWhitenStats {
+    k_mean: Vec<f32>,
+    k_scale: Vec<f32>,
+    k_inv_scale: Vec<f32>,
+    v_mean: Vec<f32>,
+    v_scale: Vec<f32>,
+    v_inv_scale: Vec<f32>,
+}
+
 #[derive(Debug)]
 struct BasinGpuSlab {
     device: Device,
@@ -619,6 +635,56 @@ struct BasinGpuSlab {
     gpu_pending_recent: usize,
     /// Per-KV-head GPU slab slot -> resident cold block ID (`Option<usize>`)
     slot_block_id: Vec<Vec<Option<usize>>>,
+    k_mean_gpu: Option<Tensor>,
+    k_inv_scale_gpu: Option<Tensor>,
+    v_mean_gpu: Option<Tensor>,
+    v_inv_scale_gpu: Option<Tensor>,
+    q_whiten_h_q: usize,
+    k_scale_q_gpu: Option<Tensor>,
+    v_scale_q_gpu: Option<Tensor>,
+    v_mean_q_gpu: Option<Tensor>,
+}
+
+impl BasinGpuSlab {
+    fn ensure_whiten_gpu(
+        &mut self,
+        whiten: &Option<BasinWhitenStats>,
+        h_kv: usize,
+        h_q: usize,
+        d: usize,
+        dev: &Device,
+    ) -> Result<()> {
+        let Some(w) = whiten else {
+            return Ok(());
+        };
+        if self.k_mean_gpu.is_none() {
+            let sh = Shape::new(vec![1, h_kv, 1, d]);
+            self.k_mean_gpu = Some(Tensor::from_vec(w.k_mean.clone(), sh.clone(), dev)?);
+            self.k_inv_scale_gpu = Some(Tensor::from_vec(w.k_inv_scale.clone(), sh.clone(), dev)?);
+            self.v_mean_gpu = Some(Tensor::from_vec(w.v_mean.clone(), sh.clone(), dev)?);
+            self.v_inv_scale_gpu = Some(Tensor::from_vec(w.v_inv_scale.clone(), sh, dev)?);
+        }
+        if h_q > 0 && self.q_whiten_h_q != h_q {
+            let n_rep = (h_q / h_kv).max(1);
+            let mut ks_q = Vec::with_capacity(h_q * d);
+            let mut vs_q = Vec::with_capacity(h_q * d);
+            let mut vm_q = Vec::with_capacity(h_q * d);
+            for hkv in 0..h_kv {
+                let off = hkv * d;
+                for _ in 0..n_rep {
+                    ks_q.extend_from_slice(&w.k_scale[off..off + d]);
+                    vs_q.extend_from_slice(&w.v_scale[off..off + d]);
+                    vm_q.extend_from_slice(&w.v_mean[off..off + d]);
+                }
+            }
+            let sh_q = Shape::new(vec![1, h_q, 1, d]);
+            self.k_scale_q_gpu = Some(Tensor::from_vec(ks_q, sh_q.clone(), dev)?);
+            self.v_scale_q_gpu = Some(Tensor::from_vec(vs_q, sh_q.clone(), dev)?);
+            self.v_mean_q_gpu = Some(Tensor::from_vec(vm_q, sh_q, dev)?);
+            self.q_whiten_h_q = h_q;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -646,6 +712,8 @@ pub struct BasinQuestLayer {
     pub seq_len: usize,
     /// Quest rescoring cadence in decode steps (`1` = exact every step; `4` = async temporal cache).
     pub quest_stride: usize,
+    /// Exact Smooth-WHT diagonal Key+Value whitening stats (host-only, zero VRAM when swapped out).
+    whiten: Option<BasinWhitenStats>,
     sink_k: Vec<Vec<f32>>,
     sink_v: Vec<Vec<f32>>,
     recent_k: Vec<Vec<f32>>,
@@ -685,6 +753,7 @@ impl Clone for BasinQuestLayer {
             recent_len: self.recent_len,
             seq_len: self.seq_len,
             quest_stride: self.quest_stride,
+            whiten: self.whiten.clone(),
             sink_k: self.sink_k.clone(),
             sink_v: self.sink_v.clone(),
             recent_k,
@@ -715,6 +784,7 @@ impl BasinQuestLayer {
             recent_len,
             seq_len: 0,
             quest_stride: 1,
+            whiten: None,
             sink_k: vec![Vec::new(); h_kv],
             sink_v: vec![Vec::new(); h_kv],
             recent_k: vec![Vec::new(); h_kv],
@@ -855,9 +925,24 @@ impl BasinQuestLayer {
                     && n_rec_total + 1 < self.recent_len + self.block_size
                     && dst_slot < slab.exact_cap
                 {
+                    slab.ensure_whiten_gpu(&self.whiten, h_kv, 0, d, &new_k.device())?;
+                    let k_w = if let (Some(km), Some(kis)) =
+                        (&slab.k_mean_gpu, &slab.k_inv_scale_gpu)
+                    {
+                        Some(new_k.sub(km)?.mul(kis)?)
+                    } else {
+                        None
+                    };
+                    let v_w = if let (Some(vm), Some(vis)) =
+                        (&slab.v_mean_gpu, &slab.v_inv_scale_gpu)
+                    {
+                        Some(new_v.sub(vm)?.mul(vis)?)
+                    } else {
+                        None
+                    };
                     kv_ops::kv_basin_append_exact(
-                        new_k,
-                        new_v,
+                        k_w.as_ref().unwrap_or(new_k),
+                        v_w.as_ref().unwrap_or(new_v),
                         &mut slab.exact_kv,
                         h_kv,
                         d,
@@ -875,8 +960,92 @@ impl BasinQuestLayer {
         // Flush any GPU-pending recent tokens back to host once per `block_size` (or prefill)
         self.flush_gpu_pending_to_host()?;
 
-        let kv = new_k.to_vec()?;
-        let vv = new_v.to_vec()?;
+        let mut kv = new_k.to_vec()?;
+        let mut vv = new_v.to_vec()?;
+        // Calibrate exact Smooth-WHT diagonal Key+Value whitening once on first chunk (`seq_len == 0`).
+        if self.whiten.is_none() && self.seq_len == 0 && t_new >= 4 {
+            let inv_t = 1.0 / (t_new as f32);
+            let mut k_mean = vec![0.0f32; h_kv * d];
+            let mut k_scale = vec![1.0f32; h_kv * d];
+            let mut k_inv_scale = vec![1.0f32; h_kv * d];
+            let mut v_mean = vec![0.0f32; h_kv * d];
+            let mut v_scale = vec![1.0f32; h_kv * d];
+            let mut v_inv_scale = vec![1.0f32; h_kv * d];
+            let mut k_rms_buf = vec![0.0f32; d];
+            let mut v_rms_buf = vec![0.0f32; d];
+            let mut needs_whiten = false;
+            for h in 0..h_kv {
+                let h_off = h * d;
+                for t in 0..t_new {
+                    let off = (h * t_new + t) * d;
+                    for j in 0..d {
+                        k_mean[h_off + j] += kv[off + j] * inv_t;
+                        v_mean[h_off + j] += vv[off + j] * inv_t;
+                    }
+                }
+                for j in 0..d {
+                    let km = k_mean[h_off + j];
+                    let vm = v_mean[h_off + j];
+                    let mut kvar = 0.0f32;
+                    let mut vvar = 0.0f32;
+                    for t in 0..t_new {
+                        let off = (h * t_new + t) * d;
+                        let dk = kv[off + j] - km;
+                        let dv = vv[off + j] - vm;
+                        kvar += dk * dk * inv_t;
+                        vvar += dv * dv * inv_t;
+                    }
+                    k_rms_buf[j] = kvar.sqrt();
+                    v_rms_buf[j] = vvar.sqrt();
+                }
+                let mut k_sorted = k_rms_buf.clone();
+                let mut v_sorted = v_rms_buf.clone();
+                k_sorted.sort_by(|a, b| a.total_cmp(b));
+                v_sorted.sort_by(|a, b| a.total_cmp(b));
+                let k_thresh = (k_sorted[d / 2] * 2.0).max(1.0);
+                let v_thresh = (v_sorted[d / 2] * 2.0).max(1.0);
+                for j in 0..d {
+                    // Outlier-only attenuation (scale >= 1.0): NEVER amplifies quiet/noisy channels
+                    // (zero regression on Llama/SmolLM2), while crushing Qwen2/Qwen2.5 +/-214 RoPE
+                    // and v_proj.bias outliers down to O(median) before WHT-INT4 quantization!
+                    let ks = (k_rms_buf[j] / k_thresh).max(1.0).clamp(1.0, 1e4);
+                    let vs = (v_rms_buf[j] / v_thresh).max(1.0).clamp(1.0, 1e4);
+                    k_scale[h_off + j] = ks;
+                    k_inv_scale[h_off + j] = 1.0 / ks;
+                    v_scale[h_off + j] = vs;
+                    v_inv_scale[h_off + j] = 1.0 / vs;
+                    if k_mean[h_off + j].abs() > 0.25
+                        || v_mean[h_off + j].abs() > 0.25
+                        || ks > 1.01
+                        || vs > 1.01
+                    {
+                        needs_whiten = true;
+                    }
+                }
+            }
+            if needs_whiten {
+                self.whiten = Some(BasinWhitenStats {
+                    k_mean,
+                    k_scale,
+                    k_inv_scale,
+                    v_mean,
+                    v_scale,
+                    v_inv_scale,
+                });
+            }
+        }
+        if let Some(ref w) = self.whiten {
+            for h in 0..h_kv {
+                let h_off = h * d;
+                for t in 0..t_new {
+                    let off = (h * t_new + t) * d;
+                    for j in 0..d {
+                        kv[off + j] = (kv[off + j] - w.k_mean[h_off + j]) * w.k_inv_scale[h_off + j];
+                        vv[off + j] = (vv[off + j] - w.v_mean[h_off + j]) * w.v_inv_scale[h_off + j];
+                    }
+                }
+            }
+        }
         for t in 0..t_new {
             let cur_pos = self.seq_len;
             for h in 0..h_kv {
@@ -930,10 +1099,16 @@ impl BasinQuestLayer {
                 let n_rec_host = self.recent_k[0].len() / d;
                 let active_blocks = n_blocks.min(top_k_blocks);
                 let n_hot = active_blocks * self.block_size;
-                let slab = hc.gpu_slab.as_ref().unwrap();
+                let slab = hc.gpu_slab.as_mut().unwrap();
+                slab.ensure_whiten_gpu(&self.whiten, self.h_kv, h_q, d, &dev)?;
                 let n_exact = n_sink + n_rec_host + slab.gpu_pending_recent;
-                let out = kv_ops::flash_decode_attn_basin_wht4(
-                    q,
+                let q_w = if let Some(ref ks) = slab.k_scale_q_gpu {
+                    Some(q.mul(ks)?)
+                } else {
+                    None
+                };
+                let out_raw = kv_ops::flash_decode_attn_basin_wht4(
+                    q_w.as_ref().unwrap_or(q),
                     &slab.exact_kv,
                     &slab.hot_kv_q4,
                     &slab.hot_kv_sc,
@@ -947,6 +1122,13 @@ impl BasinQuestLayer {
                     n_hot,
                     scale,
                 )?;
+                let out = if let (Some(vs), Some(vm)) =
+                    (&slab.v_scale_q_gpu, &slab.v_mean_q_gpu)
+                {
+                    out_raw.mul(vs)?.add(vm)?
+                } else {
+                    out_raw
+                };
                 hc.vram_hits += active_blocks * self.h_kv;
                 hc.steps_since_rescore += 1;
                 return Ok(out);
@@ -957,7 +1139,17 @@ impl BasinQuestLayer {
         let mut head_selected: Vec<Vec<usize>> = vec![Vec::new(); self.h_kv];
         let mut qv_opt: Option<Vec<f32>> = None;
         if n_blocks > 0 || !matches!(dev, Device::Gpu(_)) {
-            let qv = q.to_vec()?;
+            let mut qv = q.to_vec()?;
+            if let Some(ref w) = self.whiten {
+                for hq in 0..h_q {
+                    let hkv = hq / n_rep;
+                    let ks = &w.k_scale[hkv * d..(hkv + 1) * d];
+                    let qr = &mut qv[hq * d..(hq + 1) * d];
+                    for j in 0..d {
+                        qr[j] *= ks[j];
+                    }
+                }
+            }
             if n_blocks > 0 {
                 let mut q_rot = vec![0.0f32; d];
                 for hkv in 0..self.h_kv {
@@ -1005,6 +1197,14 @@ impl BasinQuestLayer {
                     synced_sinks: 0,
                     gpu_pending_recent: 0,
                     slot_block_id: vec![vec![None; top_k_blocks]; self.h_kv],
+                    k_mean_gpu: None,
+                    k_inv_scale_gpu: None,
+                    v_mean_gpu: None,
+                    v_inv_scale_gpu: None,
+                    q_whiten_h_q: 0,
+                    k_scale_q_gpu: None,
+                    v_scale_q_gpu: None,
+                    v_mean_q_gpu: None,
                 });
             }
 
@@ -1075,8 +1275,14 @@ impl BasinQuestLayer {
                 }
             }
 
-            let out = kv_ops::flash_decode_attn_basin_wht4(
-                q,
+            slab.ensure_whiten_gpu(&self.whiten, self.h_kv, h_q, d, &dev)?;
+            let q_w = if let Some(ref ks) = slab.k_scale_q_gpu {
+                Some(q.mul(ks)?)
+            } else {
+                None
+            };
+            let out_raw = kv_ops::flash_decode_attn_basin_wht4(
+                q_w.as_ref().unwrap_or(q),
                 &slab.exact_kv,
                 &slab.hot_kv_q4,
                 &slab.hot_kv_sc,
@@ -1090,6 +1296,13 @@ impl BasinQuestLayer {
                 n_hot,
                 scale,
             )?;
+            let out = if let (Some(vs), Some(vm)) =
+                (&slab.v_scale_q_gpu, &slab.v_mean_q_gpu)
+            {
+                out_raw.mul(vs)?.add(vm)?
+            } else {
+                out_raw
+            };
             hc.vram_hits += step_hits;
             hc.pcie_fetches += step_fetches;
             hc.steps_since_rescore = 1;
@@ -1180,6 +1393,12 @@ impl BasinQuestLayer {
                 idx += 1;
                 let vs = &self.recent_v[hkv][t * d..(t + 1) * d];
                 for j in 0..d { o_row[j] += p * vs[j]; }
+            }
+            if let Some(ref w) = self.whiten {
+                let base = hkv * d;
+                for j in 0..d {
+                    o_row[j] = o_row[j] * w.v_scale[base + j] + w.v_mean[base + j];
+                }
             }
         }
 
