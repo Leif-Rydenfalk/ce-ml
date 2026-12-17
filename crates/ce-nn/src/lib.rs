@@ -552,4 +552,85 @@ mod tests {
             assert_eq!(dk_err, 0.0, "Duo+KiviQ4Gpu fork+swap roundtrip must be bit-exact!");
         });
     }
+
+    #[test]
+    fn test_continuous_batched_decode_exact_match_heterogeneous_lengths() {
+        let dev = Device::best();
+        let vm = VarMap::with_seed(dev.clone(), 4242);
+        let mut cfg = TransformerConfig::tiny_chat(48);
+        cfg.d_model = 64;
+        cfg.n_layers = 2;
+        cfg.n_heads = 4;
+        cfg.n_kv_heads = 2;
+        cfg.d_ff = 128;
+        let model = TransformerLM::new(cfg, vm.builder()).unwrap();
+        let prefixes: [Vec<u32>; 4] = [
+            vec![1, 2, 3, 4, 5],
+            vec![6, 7, 8, 9, 10, 11, 12, 13, 14],
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27],
+            vec![28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44],
+        ];
+        let decode_steps: [[u32; 4]; 3] = [
+            [7, 13, 21, 33],
+            [9, 19, 25, 41],
+            [3, 11, 29, 45],
+        ];
+        let kinds = [
+            KvCacheKind::PreallocFlash { capacity: 64 },
+            KvCacheKind::KiviQ4Gpu {
+                capacity: 64,
+                sink_len: 4,
+                group_size: 8,
+            },
+            KvCacheKind::BasinQuest {
+                vram_budget: 24,
+                block_size: 4,
+            },
+        ];
+        no_grad(|| {
+            for kind in kinds {
+                let mut ref_caches: Vec<SmartKvCache> = (0..4)
+                    .map(|_| model.new_smart_cache(kind, 1, &dev))
+                    .collect();
+                let mut bat_caches: Vec<SmartKvCache> = (0..4)
+                    .map(|_| model.new_smart_cache(kind, 1, &dev))
+                    .collect();
+                for i in 0..4 {
+                    let _ = model
+                        .forward_with_smart_cache_last(&prefixes[i], 1, prefixes[i].len(), &mut ref_caches[i])
+                        .unwrap();
+                    let _ = model
+                        .forward_with_smart_cache_last(&prefixes[i], 1, prefixes[i].len(), &mut bat_caches[i])
+                        .unwrap();
+                }
+                let mut max_err = 0.0f32;
+                let v = model.config.vocab_size;
+                for step_toks in &decode_steps {
+                    let mut refs_mut: Vec<&mut SmartKvCache> = bat_caches.iter_mut().collect();
+                    let bat_logits = model
+                        .forward_decode_batch(step_toks, &mut refs_mut)
+                        .unwrap()
+                        .to_vec()
+                        .unwrap();
+                    for i in 0..4 {
+                        let ref_logits = model
+                            .forward_with_smart_cache_last(&[step_toks[i]], 1, 1, &mut ref_caches[i])
+                            .unwrap()
+                            .to_vec()
+                            .unwrap();
+                        let slice = &bat_logits[i * v..(i + 1) * v];
+                        for (a, b) in slice.iter().zip(ref_logits.iter()) {
+                            max_err = max_err.max((a - b).abs());
+                        }
+                    }
+                }
+                assert!(
+                    max_err < 1e-4,
+                    "Continuous batched decode mismatch for {:?}: max_err={:.6}",
+                    kind,
+                    max_err
+                );
+            }
+        });
+    }
 }

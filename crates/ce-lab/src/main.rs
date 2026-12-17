@@ -97,6 +97,19 @@ fn main() {
                 let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
                 kv_sota::run_turbo_gpu_bench(&model, &tok, &valid, &device)
             }
+            "batch-bench" => {
+                let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
+                let ctx = arg_usize(rest, "--ctx", 256);
+                let steps = arg_usize(rest, "--steps", 32);
+                let use_w4 = rest.iter().any(|a| a == "--w4");
+                let (_, model, _) = if use_w4 {
+                    load_hf_llama_model_w4(&model_dir, ctx + 128, &device)?
+                } else {
+                    load_hf_llama_model(&model_dir, ctx + 128, &device)?
+                };
+                let tok = HfBpeTokenizer::load(&model_dir.join("tokenizer.json"))?;
+                kv_sota::run_batch_bench(&model, &tok, &device, ctx, steps)
+            }
             "pool-bench" => {
                 let model_dir = PathBuf::from(arg_str(rest, "--model-dir", &default_path("models/SmolLM2-135M-Instruct")));
                 let use_w4 = rest.iter().any(|a| a == "--w4");

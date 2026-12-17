@@ -194,6 +194,28 @@ impl TransformerBlock {
             self.norm2.forward(x.add(&h2)?)
         }
     }
+
+    /// Continuous batched single-token decode across `B` simultaneous agents (`x: [B, 1, D]`).
+    /// Runs RMSNorm, QKV/O projections, and SwiGLU FFN as single `M = B` batched kernels!
+    pub fn forward_decode_batch(
+        &self,
+        x: Tensor,
+        caches: &mut [&mut crate::kv_cache::SmartLayerKvCache],
+    ) -> Result<Tensor> {
+        if self.pre_norm {
+            let h = self.norm1.forward(x.clone())?;
+            let h = self.attn.forward_decode_batch(&h, caches)?;
+            let x = x.add(&h)?;
+            let h2 = self.norm2.forward(x.clone())?;
+            let h2 = self.ffn.forward(h2)?;
+            x.add(&h2)
+        } else {
+            let h = self.attn.forward_decode_batch(&x, caches)?;
+            let x = self.norm1.forward(x.add(&h)?)?;
+            let h2 = self.ffn.forward(x.clone())?;
+            self.norm2.forward(x.add(&h2)?)
+        }
+    }
 }
 
 impl Module<Tensor> for TransformerBlock {
@@ -594,6 +616,48 @@ impl TransformerLM {
             x
         };
         let h = self.final_norm.forward(x_last)?;
+        if let Some(head) = &self.lm_head {
+            head.forward(h)
+        } else {
+            self.tok_emb.project_logits(&h)
+        }
+    }
+
+    /// Continuous batched single-token decode across `B` concurrent agents (`token_ids.len() == caches.len()`).
+    ///
+    /// Returns logits `[B, 1, V]`. Every linear, SwiGLU, and `lm_head` projection executes as a single
+    /// `M = B` batched GEMM (`W4_GEMM_BATCH` / `W4_FUSED_SWIGLU_BATCH`), sharing one weight read across
+    /// all `B` agents even when agents have heterogeneous sequence lengths or KV cache engines.
+    pub fn forward_decode_batch(
+        &self,
+        token_ids: &[u32],
+        caches: &mut [&mut crate::kv_cache::SmartKvCache],
+    ) -> Result<Tensor> {
+        let b = token_ids.len();
+        if b == 0 || caches.len() != b {
+            return Err(ce_tensor::TensorError::InvalidShape(format!(
+                "forward_decode_batch requires non-empty equal lengths: token_ids={}, caches={}",
+                b,
+                caches.len()
+            )));
+        }
+        if b == 1 {
+            return self.forward_with_smart_cache_last(token_ids, 1, 1, caches[0]);
+        }
+        let mut x = self
+            .tok_emb
+            .forward_ids(token_ids, Shape::new(vec![b, 1]))?;
+        if let Some(pos_emb) = &self.pos_emb {
+            let positions: Vec<u32> = caches.iter().map(|c| c.seq_len() as u32).collect();
+            let pe = pos_emb.forward_ids(&positions, Shape::new(vec![b, 1]))?;
+            x = x.add(&pe)?;
+        }
+        for (i, block) in self.blocks.iter().enumerate() {
+            let mut layer_caches: Vec<&mut crate::kv_cache::SmartLayerKvCache> =
+                caches.iter_mut().map(|c| &mut c.layers[i]).collect();
+            x = block.forward_decode_batch(x, &mut layer_caches)?;
+        }
+        let h = self.final_norm.forward(x)?;
         if let Some(head) = &self.lm_head {
             head.forward(h)
         } else {

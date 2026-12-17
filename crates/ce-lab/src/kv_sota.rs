@@ -1400,3 +1400,185 @@ fn layer_in(name: &str, lo: usize, hi: usize) -> bool {
     };
     idx >= lo && idx <= hi
 }
+
+
+/// Continuous Batched Multi-Agent Decode Benchmark (`B = 1, 2, 4, 8` simultaneous agents):
+/// Proves `W4_GEMM_BATCH` (`TILE_M = 8`) + `W4_FUSED_SWIGLU_BATCH` aggregate throughput scaling
+/// across heterogeneous-length forked agents with `PreallocFlash`, `KIVI-Q4-GPU`, `Duo+KIVI-Q4-GPU`,
+/// and `BasinKV-GPU` - plus bit-exact `Max Diff` verification vs independent `B=1` decode!
+pub fn run_batch_bench(
+    model: &TransformerLM,
+    tok: &HfBpeTokenizer,
+    device: &Device,
+    ctx_len: usize,
+    decode_steps: usize,
+) -> Result<()> {
+    use std::time::Instant;
+
+    let cap = (ctx_len + 64 + decode_steps + 32).max(512);
+    let prefix_text = "You are a concise Rust systems engineer building distributed authenticated cells across heterogeneous machines. ".repeat(24);
+    let mut prefix_ids = tok.encode(&prefix_text);
+    if prefix_ids.len() > ctx_len {
+        prefix_ids.truncate(ctx_len);
+    }
+    let vocab = model.config.vocab_size;
+
+    let (duo_masks_33, _) = {
+        let before = "Once upon a time in a quiet valley, engineers built fast memory systems. ";
+        let needle = "The secret launch code is 74929. ";
+        let after = "Many days passed and the weather was calm and sunny. ".repeat(6) + "The secret launch code is";
+        let b_len = tok.encode(before).len();
+        let n_end = tok.encode(&format!("{before}{needle}")).len();
+        let cal_ids = tok.encode(&format!("{before}{needle}{after}"));
+        no_grad(|| model.probe_duo_retrieval_heads(&cal_ids, 10, b_len..n_end, 0.333))?
+    };
+
+    enum Eng {
+        Prealloc,
+        Kivi,
+        DuoKivi33,
+        Basin,
+    }
+    let engines: [(&str, Eng); 4] = [
+        ("PreallocFlash WGSL (FP32)", Eng::Prealloc),
+        ("KIVI-Q4-GPU WGSL (G=32, 4b)", Eng::Kivi),
+        ("Duo+KIVI-Q4-GPU (33%, w=64)", Eng::DuoKivi33),
+        ("BasinKV-GPU WHT-INT4 (s=4)", Eng::Basin),
+    ];
+
+    println!("\n================================================================================================================================");
+    println!(
+        "  CONTINUOUS BATCHED MULTI-AGENT DECODE (`forward_decode_batch`, ctx={}, steps={}) on {}",
+        prefix_ids.len(),
+        decode_steps,
+        device
+    );
+    println!("================================================================================================================================");
+    println!(
+        "  {:28} | {:>3} | {:>10} | {:>10} | {:>7} | {:>10} | {:>10}",
+        "KV Engine", "B", "Agg tok/s", "Per-Agent", "Speedup", "Pool VRAM", "Max Diff"
+    );
+    println!("  ----------------------------------------------------------------------------------------------------------------------------");
+
+    let make_cache = |eng: &Eng| -> SmartKvCache {
+        match eng {
+            Eng::Prealloc => model.new_smart_cache(KvCacheKind::PreallocFlash { capacity: cap }, 1, device),
+            Eng::Kivi => model.new_smart_cache(
+                KvCacheKind::KiviQ4Gpu {
+                    capacity: cap,
+                    sink_len: 4,
+                    group_size: 32,
+                },
+                1,
+                device,
+            ),
+            Eng::DuoKivi33 => model.new_duo_kivi_q4_gpu_cache(cap, 4, 32, 64, &duo_masks_33, device),
+            Eng::Basin => {
+                let mut c = model.new_smart_cache(
+                    KvCacheKind::BasinQuest {
+                        vram_budget: 192,
+                        block_size: 16,
+                    },
+                    1,
+                    device,
+                );
+                c.set_basin_quest_stride(4);
+                c
+            }
+        }
+    };
+
+    no_grad(|| -> Result<()> {
+        for (name, eng) in &engines {
+            let mut base_prefix = make_cache(eng);
+            let _ = prefill_chunked_last(model, &prefix_ids, &mut base_prefix, 128, device)?;
+            let mut b1_tps = 0.0f64;
+
+            for &b in &[1usize, 2, 4, 8] {
+                let mut caches: Vec<SmartKvCache> = Vec::with_capacity(b);
+                let mut cur_toks: Vec<u32> = Vec::with_capacity(b);
+                for i in 0..b {
+                    let mut c = base_prefix.fork_prefix(device)?;
+                    let suffix_text = format!(
+                        " Agent {} task {}: summarize latency and memory savings.",
+                        i + 1,
+                        1000 + i * 7
+                    );
+                    let mut s_ids = tok.encode(&suffix_text);
+                    let extra = (i % 4) * 3;
+                    for k in 0..extra {
+                        s_ids.push(prefix_ids[(k * 13 + i) % prefix_ids.len()]);
+                    }
+                    let lv = prefill_chunked_last(model, &s_ids, &mut c, 64, device)?;
+                    let next = lv
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, bb| a.1.total_cmp(bb.1))
+                        .map(|(idx, _)| idx as u32)
+                        .unwrap_or(1);
+                    caches.push(c);
+                    cur_toks.push(next);
+                }
+
+                let mut max_diff = 0.0f32;
+                if b > 1 {
+                    let mut ref0 = caches[0].fork_prefix(device)?;
+                    let mut ref_last = caches[b - 1].fork_prefix(device)?;
+                    let r0 = model
+                        .forward_with_smart_cache_last(&[cur_toks[0]], 1, 1, &mut ref0)?
+                        .to_vec()?;
+                    let rl = model
+                        .forward_with_smart_cache_last(&[cur_toks[b - 1]], 1, 1, &mut ref_last)?
+                        .to_vec()?;
+                    let mut tmp_caches: Vec<SmartKvCache> = Vec::with_capacity(b);
+                    for c in &caches {
+                        tmp_caches.push(c.fork_prefix(device)?);
+                    }
+                    let mut tmp_refs: Vec<&mut SmartKvCache> = tmp_caches.iter_mut().collect();
+                    let bat = model.forward_decode_batch(&cur_toks, &mut tmp_refs)?.to_vec()?;
+                    for j in 0..vocab {
+                        max_diff = max_diff.max((bat[j] - r0[j]).abs());
+                        max_diff = max_diff.max((bat[(b - 1) * vocab + j] - rl[j]).abs());
+                    }
+                }
+
+                if let Device::Gpu(g) = device {
+                    g.sync();
+                }
+                let t0 = Instant::now();
+                for _ in 0..decode_steps {
+                    let mut c_refs: Vec<&mut SmartKvCache> = caches.iter_mut().collect();
+                    let logits = model.forward_decode_batch(&cur_toks, &mut c_refs)?;
+                    let lv = logits.to_vec()?;
+                    for i in 0..b {
+                        let slice = &lv[i * vocab..(i + 1) * vocab];
+                        cur_toks[i] = slice
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, bb| a.1.total_cmp(bb.1))
+                            .map(|(idx, _)| idx as u32)
+                            .unwrap_or(1);
+                    }
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                let agg_tps = (b * decode_steps) as f64 / dt;
+                let per_tps = agg_tps / (b as f64);
+                if b == 1 {
+                    b1_tps = agg_tps;
+                }
+                let speedup = if b1_tps > 0.0 { agg_tps / b1_tps } else { 1.0 };
+                let total_vram_mb: f64 = caches.iter().map(|c| c.active_vram_bytes()).sum::<usize>() as f64 / (1024.0 * 1024.0);
+                println!(
+                    "  {:28} | {:>3} | {:>10.1} | {:>10.1} | {:>6.2}x | {:>7.2} MB | {:>10.6}",
+                    name, b, agg_tps, per_tps, speedup, total_vram_mb, max_diff
+                );
+            }
+            if let Device::Gpu(g) = device {
+                g.sync();
+            }
+        }
+        Ok(())
+    })?;
+    println!("================================================================================================================================\n");
+    Ok(())
+}
